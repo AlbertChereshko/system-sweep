@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=system-sweep
+Comment=Daily check of what can be cleaned up
+Comment[ru]=Ежедневная проверка, что можно почистить
+Exec=system-sweep tray --hidden
+Icon=system-sweep
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

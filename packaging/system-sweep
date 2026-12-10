@@ -1,0 +1,10 @@
+#!/usr/bin/python3 -I
+"""Запуск system-sweep из пакета: код лежит в /usr/lib/system-sweep."""
+import sys
+
+sys.path.insert(0, "/usr/lib/system-sweep")
+
+from sweep.__main__ import main  # noqa: E402
+
+sys.argv[0] = "system-sweep"
+raise SystemExit(main())

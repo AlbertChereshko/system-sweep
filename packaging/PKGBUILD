@@ -1,0 +1,40 @@
+# Maintainer: Albert Chereshko
+# Сборка из папки проекта (без AUR):  cd packaging && makepkg -f
+pkgname=system-sweep
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Tray app that checks the system daily and suggests what can be cleaned up'
+arch=('any')
+url='https://github.com/AlbertChereshko/system-sweep'
+license=('MIT')
+depends=('python' 'python-gobject' 'glib2' 'gtk3' 'hicolor-icon-theme' 'libappindicator' 'libnotify' 'polkit' 'pacman-contrib')
+optdepends=('yay: cleaning the yay cache is shown only if yay is used')
+
+# namcap E «File referenced in startdir» ожидаем: пакет собирается из папки проекта, не из source=().
+_root="$(realpath "$startdir/..")"
+
+prepare() {
+  # Сборка берёт ровно то, что лежит в папке проекта; пакет не должен попасть без иконок.
+  test -f "$_root/data/icons/hicolor/scalable/apps/system-sweep.svg"
+}
+
+package() {
+  cd "$_root"
+  install -d "$pkgdir/usr/lib/$pkgname/sweep"
+  install -m644 sweep/*.py "$pkgdir/usr/lib/$pkgname/sweep/"
+  python -m compileall -q -d "/usr/lib/$pkgname/sweep" "$pkgdir/usr/lib/$pkgname/sweep"
+
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm755 packaging/system-sweep "$pkgdir/usr/bin/system-sweep"
+  install -Dm644 packaging/system-sweep.desktop \
+    "$pkgdir/usr/share/applications/org.albert.SystemSweep.desktop"
+  install -Dm644 packaging/system-sweep-autostart.desktop \
+    "$pkgdir/etc/xdg/autostart/system-sweep.desktop"
+  install -Dm644 packaging/org.albert.SystemSweep.metainfo.xml \
+    "$pkgdir/usr/share/metainfo/org.albert.SystemSweep.metainfo.xml"
+
+  local icons=data/icons/hicolor f
+  while IFS= read -r -d '' f; do
+    install -Dm644 "$f" "$pkgdir/usr/share/icons/hicolor/${f#$icons/}"
+  done < <(find "$icons" -type f \( -name '*.png' -o -name '*.svg' \) -print0)
+}

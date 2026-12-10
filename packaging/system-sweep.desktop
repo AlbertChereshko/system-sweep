@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=system-sweep
+Name[ru]=system-sweep
+Comment=Suggests what can be cleaned up on the system
+Comment[ru]=Подсказывает, что можно почистить в системе
+Exec=system-sweep tray
+Icon=system-sweep
+Terminal=false
+Categories=System;
+Keywords=cleanup;disk;cache;clean;очистка;диск;кэш;

@@ -1,0 +1,553 @@
+"""Значок в трее, окно со списком и уведомление. Единственный модуль с GTK.
+
+Окно ничего не удаляет само: очистка идёт через cleaner.execute после диалога,
+в котором виден весь список. Долгие дела (проверка, очистка) идут в потоке.
+"""
+
+import sys
+import threading
+import time
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("AppIndicator3", "0.1")
+gi.require_version("Notify", "0.7")
+from gi.repository import AppIndicator3, Gio, GLib, GObject, Gtk, Notify
+
+from . import history, schedule
+from .cleaner import (
+    ROOT_ACTIONS,
+    Busy,
+    build_plan,
+    elevate,
+    execute,
+    execute_quiet,
+    quiet_steps,
+)
+from .model import (
+    notification_text,
+    result_text,
+    should_notify,
+    take,
+    targets_text,
+)
+from .scanner import Paths, big_folders
+from .text import describe, human, printable
+
+APP_ID = "org.albert.SystemSweep"
+ICON = "system-sweep-symbolic"  # в трее
+APP_ICON = "system-sweep"       # в окне и уведомлении
+# Рядом с кодом иконки лежат, пока приложение не установлено пакетом.
+ICON_DIR = Path(__file__).resolve().parent.parent / "data" / "icons"
+TICK = 3600  # как часто смотреть, не пора ли проверять
+
+
+def work(job, done):
+    """job() в потоке, затем done(результат, ошибка) в главном потоке."""
+    def target():
+        try:
+            outcome = (job(), None)
+        except Exception as exc:  # noqa: BLE001  поток не должен оставить окно занятым
+            outcome = (None, exc)
+        GLib.idle_add(done, *outcome)
+    threading.Thread(target=target, daemon=True).start()
+
+
+def label(text="", **props):
+    widget = Gtk.Label(label=text, xalign=0, **props)
+    widget.set_line_wrap(True)
+    return widget
+
+
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="system-sweep", icon_name=APP_ICON,
+                         default_width=560, default_height=640)
+        self.app = app
+        self.checked = set()
+        self.busy = False
+        self.connect("delete-event", lambda *_: self.hide_on_delete())
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
+        self.add(root)
+
+        top = Gtk.Box(spacing=8)
+        self.total = label("Проверяю…", hexpand=True)
+        self.spinner = Gtk.Spinner()
+        self.recheck = Gtk.Button(label="Проверить")
+        self.recheck.connect("clicked", lambda *_: app.check())
+        self.folders = Gtk.Button(label="Крупные папки")
+        self.folders.connect("clicked", lambda *_: self.show_folders())
+        for widget in (self.total, self.spinner, self.folders, self.recheck):
+            top.pack_start(widget, widget is self.total, True, 0)
+        root.pack_start(top, False, False, 0)
+
+        self.trend = label(no_show_all=True)
+        self.trend.get_style_context().add_class("dim-label")
+        root.pack_start(self.trend, False, False, 0)
+        self.hint = label(no_show_all=True)
+        self.hint.get_style_context().add_class("warning")
+        root.pack_start(self.hint, False, False, 0)
+
+        self.status = label(no_show_all=True)
+        root.pack_start(self.status, False, False, 0)
+
+        self.rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroll.add(self.rows)
+        root.pack_start(scroll, True, True, 0)
+
+        bottom = Gtk.Box(spacing=8)
+        self.marked = label("", hexpand=True)
+        self.clean = Gtk.Button(label="Очистить…")
+        self.clean.get_style_context().add_class("destructive-action")
+        self.clean.connect("clicked", lambda *_: self.ask_clean())
+        bottom.pack_start(self.marked, True, True, 0)
+        bottom.pack_start(self.clean, False, False, 0)
+        root.pack_start(bottom, False, False, 0)
+        root.show_all()
+        self.refresh_controls()
+
+    # --- состояние ---------------------------------------------------------
+
+    def set_busy(self, text=""):
+        self.busy = bool(text)
+        self.show_status(text)
+        self.spinner.set_visible(self.busy)
+        self.spinner.start() if self.busy else self.spinner.stop()
+        self.app.busy_changed(self.busy)
+        self.refresh_controls()
+
+    def show_status(self, text):
+        self.status.set_text(text)
+        self.status.set_visible(bool(text))
+
+    def refresh_controls(self):
+        snapshot = self.app.snapshot
+        self.recheck.set_sensitive(not self.busy)
+        self.folders.set_sensitive(not self.busy)
+        self.clean.set_sensitive(not self.busy and bool(self.checked))
+        size = snapshot.selected_size(self.checked) if snapshot else 0
+        self.marked.set_text(f"Отмечено: {human(size)}")
+        self.app.update_clean_item(not self.busy and bool(self.checked), size)
+
+    def show_snapshot(self, snapshot, trend="", hint=""):
+        self.checked = snapshot.default_checked(history.declined_keys(self.app.paths))
+        for widget, text in ((self.trend, trend), (self.hint, hint)):
+            widget.set_text(text)
+            widget.set_visible(bool(text))
+        self.total.set_text(f"Можно освободить: {human(snapshot.total)}")
+        for child in self.rows.get_children():
+            self.rows.remove(child)
+        for item in snapshot.rows():
+            self.rows.pack_start(self.row(snapshot, item), False, False, 0)
+        views = snapshot.view_only()
+        if views:
+            self.rows.pack_start(Gtk.Separator(), False, False, 6)
+            self.rows.pack_start(label("Только просмотр: здесь ничего не удаляется"),
+                                 False, False, 0)
+            for item in views:
+                self.rows.pack_start(self.view_row(item), False, False, 0)
+        self.rows.show_all()
+        self.refresh_controls()
+
+    # --- строки ------------------------------------------------------------
+
+    def row(self, snapshot, item):
+        step = snapshot.steps.get(item.key)
+        if step:
+            body = targets_text(step)
+        else:
+            body = item.error or snapshot.skipped.get(item.title) or "Чистить нечего"
+        if item.error:
+            size = "ошибка"
+        else:
+            size = ("≥ " if (step or item).partial else "") + human((step or item).size)
+        check = Gtk.CheckButton(active=item.key in self.checked, sensitive=step is not None)
+        check.connect("toggled", self.toggled, item.key)
+        arrow = Gtk.Label(label="▸")
+        title = Gtk.Box(spacing=8)
+        title.pack_start(arrow, False, False, 0)
+        title.pack_start(label(item.title, hexpand=True), True, True, 0)
+        title.pack_start(Gtk.Label(label=size), False, False, 0)
+        if item.needs_root:
+            title.pack_start(Gtk.Label(label="🔒", tooltip_text="Для этого пункта спросят пароль"),
+                             False, False, 0)
+        click = Gtk.EventBox()
+        click.add(title)
+        head = Gtk.Box(spacing=8)
+        head.pack_start(check, False, False, 0)
+        head.pack_start(click, True, True, 0)
+        revealer = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.NONE)
+
+        def toggle():
+            show = not revealer.get_reveal_child()
+            # Подробности строятся при первом раскрытии: путей бывают сотни.
+            if show and revealer.get_child() is None:
+                details = self.details(item, body)
+                revealer.add(details)
+                details.show_all()
+            revealer.set_reveal_child(show)
+            arrow.set_text("▾" if show else "▸")
+
+        click.connect("button-press-event", lambda *_: toggle())
+        row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        row.pack_start(head, False, False, 0)
+        row.pack_start(revealer, False, False, 0)
+        row.toggle = toggle
+        return row
+
+    def details(self, item, body):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, margin_start=28)
+        if item.note:
+            box.pack_start(label(item.note), False, False, 0)
+        text = label(body, selectable=True)
+        text.set_line_wrap(False)
+        scroll = Gtk.ScrolledWindow(propagate_natural_height=True, max_content_height=180)
+        scroll.add(text)
+        box.pack_start(scroll, False, False, 0)
+        return box
+
+    def view_row(self, item):
+        box = Gtk.Box(spacing=8, margin_start=28)
+        size = "ошибка" if item.error else ("≥ " if item.partial else "") + human(item.size)
+        box.pack_start(label(item.title, hexpand=True, tooltip_text=item.note or None),
+                       True, True, 0)
+        box.pack_start(Gtk.Label(label=size), False, False, 0)
+        return box
+
+    def toggled(self, check, key):
+        (self.checked.add if check.get_active() else self.checked.discard)(key)
+        self.refresh_controls()
+
+    # --- крупные папки -----------------------------------------------------
+
+    def show_folders(self):
+        self.set_busy("Считаю папки…")
+        home = self.app.paths.home
+        work(lambda: big_folders(home), self.folders_ready)
+
+    def folders_ready(self, found, error):
+        self.set_busy()
+        if error:
+            return self.message("Не удалось посчитать папки", error, Gtk.MessageType.ERROR)
+        sizes, partial = found
+        dialog = Gtk.Dialog(title="Крупные папки", transient_for=self, modal=True)
+        dialog.add_button("Закрыть", Gtk.ResponseType.CLOSE)
+        box = dialog.get_content_area()
+        box.set_spacing(8)
+        box.set_border_width(12)
+        box.pack_start(label(f"Крупные папки в {printable(self.app.paths.home)}\n"
+                             "Только просмотр: отсюда ничего не удаляется."),
+                       False, False, 0)
+        grid = Gtk.Grid(column_spacing=12, row_spacing=4, margin_top=4)
+        top = max((size for _, size in sizes), default=0) or 1
+        for row, (name, size) in enumerate(sizes):
+            bar = Gtk.ProgressBar(fraction=size / top, hexpand=True, valign=Gtk.Align.CENTER)
+            size_label = Gtk.Label(label=("≥ " if partial else "") + human(size), xalign=1)
+            grid.attach(label(printable(name), width_chars=18), 0, row, 1, 1)
+            grid.attach(size_label, 1, row, 1, 1)
+            grid.attach(bar, 2, row, 1, 1)
+        if not sizes:
+            grid.attach(label("Папок не нашлось."), 0, 0, 1, 1)
+        box.pack_start(grid, False, False, 0)
+        if partial:
+            box.pack_start(label("Часть папок недоступна, размеры показаны не полностью."),
+                           False, False, 0)
+        dialog.show_all()
+        dialog.run()
+        dialog.destroy()
+
+    # --- очистка -----------------------------------------------------------
+
+    def ask_clean(self):
+        snapshot = self.app.snapshot
+        keys = [item.key for item in snapshot.rows() if item.key in self.checked]
+        self.set_busy("Готовлю список…")
+        # Список строится заново: удаляется ровно то, что покажет диалог.
+        work(lambda: build_plan(keys, self.app.paths), self.plan_ready)
+
+    def plan_ready(self, plan, error):
+        self.set_busy()
+        if error:
+            return self.message("Не удалось составить список", error, Gtk.MessageType.ERROR)
+        steps, skipped = plan
+        if not steps:
+            text = "\n".join(f"{title}: {printable(reason)}" for title, reason in skipped)
+            return self.message("Чистить нечего", text or "Список пуст.", Gtk.MessageType.INFO)
+        if self.confirm(steps, skipped):
+            offered = self.app.snapshot.default_checked()
+            history.record_decision(self.app.paths, offered, self.checked)
+            self.set_busy("Чищу…")
+            work(lambda: execute(steps, self.app.paths, lambda _: True, self.app.elevated),
+                 self.cleaned)
+
+    def confirm(self, steps, skipped):
+        dialog = Gtk.Dialog(title="Удалить без возможности восстановить?",
+                            transient_for=self, modal=True)
+        dialog.add_button("Отмена", Gtk.ResponseType.CANCEL)
+        delete = dialog.add_button("Удалить", Gtk.ResponseType.ACCEPT)
+        delete.get_style_context().add_class("destructive-action")
+        dialog.set_default_response(Gtk.ResponseType.CANCEL)
+        box = dialog.get_content_area()
+        box.set_spacing(8)
+        box.set_border_width(12)
+        box.pack_start(label("Будет удалено всё, что перечислено ниже. Вернуть нельзя."
+                             + ("\nДля системных пунктов спросят пароль."
+                                if any(s.key in ROOT_ACTIONS for s in steps) else "")),
+                       False, False, 0)
+        view = Gtk.TextView(editable=False, monospace=True, cursor_visible=False)
+        view.get_buffer().set_text(describe(steps, skipped, full=True))
+        scroll = Gtk.ScrolledWindow(min_content_width=620, min_content_height=340)
+        scroll.add(view)
+        box.pack_start(scroll, True, True, 0)
+        dialog.show_all()
+        answer = dialog.run()
+        dialog.destroy()
+        return answer == Gtk.ResponseType.ACCEPT
+
+    def cleaned(self, results, error):
+        self.set_busy()
+        if error:
+            self.message("Очистка остановлена", error, Gtk.MessageType.ERROR)
+        elif results is None:
+            self.message("Ничего не удалено", "Список пуст.", Gtk.MessageType.INFO)
+        else:
+            history.record_freed(self.app.paths, sum(r.freed for r in results))
+            self.message("Готово", result_text(results, self.app.paths.log),
+                         Gtk.MessageType.INFO)
+        self.app.check()
+
+    def message(self, title, text, kind):
+        dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=kind,
+                                   buttons=Gtk.ButtonsType.CLOSE, text=title)
+        dialog.set_property("secondary-text", printable(text))
+        dialog.run()
+        dialog.destroy()
+
+
+class App(Gtk.Application):
+    def __init__(self, paths, scan_job=take, elevated=elevate, app_id=APP_ID,
+                 flags=Gio.ApplicationFlags.FLAGS_NONE, hidden=False):
+        super().__init__(application_id=app_id, flags=flags)
+        self.hidden = hidden  # первый запуск без окна, например из автозапуска
+        self.paths, self.scan_job, self.elevated = paths, scan_job, elevated
+        self.snapshot = None
+        self.window = None
+        self.notification = None
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        self.hold()  # живёт в трее и без окна
+        Notify.init("system-sweep")
+        self.follow_dark_theme()
+        if ICON_DIR.is_dir():
+            Gtk.IconTheme.get_default().append_search_path(str(ICON_DIR))
+        self.window = Window(self)
+        self.build_tray()
+        self.check(notify=True)
+        GLib.timeout_add_seconds(TICK, self.tick)
+
+    def follow_dark_theme(self):
+        """GTK 3 сам не читает тёмную тему GNOME: переносим color-scheme в настройку GTK."""
+        source = Gio.SettingsSchemaSource.get_default()
+        if not source or not source.lookup("org.gnome.desktop.interface", True):
+            return
+        gnome = Gio.Settings.new("org.gnome.desktop.interface")
+        gtk = Gtk.Settings.get_default()
+
+        def apply(*_):
+            gtk.set_property("gtk-application-prefer-dark-theme",
+                             gnome.get_string("color-scheme") == "prefer-dark")
+        apply()
+        gnome.connect("changed::color-scheme", apply)
+        self.gnome_settings = gnome  # иначе слежение пропадёт вместе с объектом
+
+    def do_activate(self):
+        if self.hidden:  # окно не нужно только при самом первом запуске
+            self.hidden = False
+            return
+        self.window.present()
+
+    def tick(self):
+        """Раз в час смотрит на часы: если с прошлой проверки прошли сутки, проверяет."""
+        if schedule.check_due(self.paths):
+            self.check(notify=True)
+        return True
+
+    def build_tray(self):
+        self.indicator = AppIndicator3.Indicator.new(
+            "system-sweep", ICON, AppIndicator3.IndicatorCategory.SYSTEM_SERVICES)
+        if ICON_DIR.is_dir():
+            self.indicator.set_icon_theme_path(str(ICON_DIR))
+        self.indicator.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
+        self.menu = Gtk.Menu()
+        self.total_item = Gtk.MenuItem(label="Проверяю…", sensitive=False)
+        open_item = Gtk.MenuItem(label="Открыть")
+        open_item.connect("activate", lambda *_: self.activate())
+        self.clean_item = Gtk.MenuItem(label="Очистить отмеченное…", sensitive=False)
+        self.clean_item.connect("activate", lambda *_: self.clean_marked())
+        self.settings_item = Gtk.MenuItem(label="Настройки…")
+        self.settings_item.connect("activate", lambda *_: self.show_settings())
+        self.check_item = Gtk.MenuItem(label="Проверить сейчас")
+        self.check_item.connect("activate", lambda *_: self.check())
+        self.quit_item = Gtk.MenuItem(label="Выход")
+        self.quit_item.connect("activate", lambda *_: self.quit())
+        for item in (self.total_item, open_item, self.clean_item, self.check_item,
+                     self.settings_item, Gtk.SeparatorMenuItem(), self.quit_item):
+            self.menu.append(item)
+        self.menu.show_all()
+        self.indicator.set_menu(self.menu)
+
+    def clean_marked(self):
+        """Чистка по отмеченным в окне пунктам; перед удалением всё равно показывается список."""
+        self.window.present()
+        self.window.ask_clean()
+
+    def update_clean_item(self, enabled, size):
+        if not hasattr(self, "clean_item"):  # окно строится раньше меню
+            return
+        self.clean_item.set_sensitive(enabled)
+        self.clean_item.set_label(f"Очистить отмеченное ({human(size)})…" if enabled
+                                  else "Очистить отмеченное…")
+
+    def show_settings(self):
+        dialog = Gtk.Dialog(title="Настройки", transient_for=self.window, modal=True)
+        dialog.add_button("Отмена", Gtk.ResponseType.CANCEL)
+        dialog.add_button("Сохранить", Gtk.ResponseType.OK)
+        spin = Gtk.SpinButton.new_with_range(schedule.LIMIT_MIN_GB, schedule.LIMIT_MAX_GB, 0.5)
+        spin.set_digits(1)
+        spin.set_value(schedule.limit_gb(self.paths))
+        row = Gtk.Box(spacing=8)
+        row.pack_start(label("Уведомлять, если можно освободить больше, ГБ:"), False, False, 0)
+        row.pack_start(spin, False, False, 0)
+        note = label("Уведомление приходит не чаще раза в день.")
+        note.get_style_context().add_class("dim-label")
+        quiet = Gtk.CheckButton(label="Чистить тихо раз в сутки, без списка и вопросов")
+        quiet.set_active(schedule.quiet_enabled(self.paths))
+        quiet_spin = Gtk.SpinButton.new_with_range(schedule.LIMIT_MIN_GB, schedule.LIMIT_MAX_GB, 0.5)
+        quiet_spin.set_digits(1)
+        quiet_spin.set_value(schedule.quiet_gb(self.paths))
+        quiet_row = Gtk.Box(spacing=8, margin_start=24)
+        quiet_row.pack_start(label("Если набралось больше, ГБ:"), False, False, 0)
+        quiet_row.pack_start(quiet_spin, False, False, 0)
+        quiet.bind_property("active", quiet_row, "sensitive", GObject.BindingFlags.SYNC_CREATE)
+        quiet_note = label("Считается только кэш сборки yay, чистится без пароля, если он не меньше "
+                           "порога. Локальные правки в клонах AUR пропадут, -git-пакеты "
+                           "склонируются заново. Каждая чистка пишется в журнал и показывается "
+                           "уведомлением; при идущей сборке откладывается.", max_width_chars=48)
+        quiet_note.get_style_context().add_class("dim-label")
+        quiet_note.set_margin_start(24)
+        box = dialog.get_content_area()
+        box.set_spacing(8)
+        for child in (row, note, Gtk.Separator(), quiet, quiet_row, quiet_note):
+            child.set_margin_start(12)
+            child.set_margin_end(12)
+            box.pack_start(child, False, False, 0)
+        box.set_margin_top(8)
+        dialog.show_all()
+        answer = dialog.run()
+        if answer == Gtk.ResponseType.OK:
+            schedule.set_limit_gb(self.paths, spin.get_value())
+            schedule.set_quiet(self.paths, quiet.get_active(), quiet_spin.get_value())
+        dialog.destroy()
+
+    def show_total(self, snapshot, error=False):
+        """Размер на значке (там, где GNOME показывает подпись) и в подсказке."""
+        if error:
+            text, short = "Проверка не удалась", ""
+        else:
+            total = snapshot.total
+            text = f"Можно освободить: {human(total)}" if total else "Чисто"
+            short = human(total) if total else ""
+            text += time.strftime("\nПроверено в %H:%M")
+        self.total_item.set_label(text.splitlines()[0])
+        self.indicator.set_label(short, "99,9 ГБ")
+        self.indicator.set_title(text)
+
+    def busy_changed(self, busy):
+        # Выйти посреди очистки значит бросить удаление на полпути.
+        self.quit_item.set_sensitive(not busy)
+        self.check_item.set_sensitive(not busy)
+
+    def check(self, notify=False):
+        if self.window.busy:
+            return
+        self.window.set_busy("Проверяю…")
+        work(lambda: self.scan_job(self.paths),
+             lambda snapshot, error: self.checked(snapshot, error, notify))
+
+    def checked(self, snapshot, error, notify):
+        self.window.set_busy()
+        if error:
+            self.window.total.set_text("Проверка не удалась")
+            self.window.show_status(printable(error))
+            self.show_total(None, error=True)
+            return
+        self.snapshot = snapshot
+        schedule.save(self.paths, checked=time.time())
+        history.record_total(self.paths, snapshot.total)
+        self.window.show_snapshot(snapshot, history.trend_text(self.paths),
+                                  history.fast_growth_text(self.paths))
+        self.show_total(snapshot)
+        if notify and schedule.quiet_enabled(self.paths) \
+                and quiet_steps(snapshot.steps.values(), schedule.quiet_bytes(self.paths)):
+            self.clean_quietly(snapshot)
+            return
+        if notify and should_notify(snapshot, schedule.limit_bytes(self.paths)) and schedule.remind_due(self.paths):
+            schedule.save(self.paths, reminded=time.time())
+            self.notify(snapshot)
+
+    def clean_quietly(self, snapshot):
+        """Единственное удаление без показа списка: включено галочкой, пишет журнал, сообщает итог."""
+        limit = schedule.quiet_bytes(self.paths)
+        self.window.set_busy("Чищу тихо…")
+        work(lambda: execute_quiet(list(snapshot.steps.values()), self.paths, limit),
+             self.quietly_cleaned)
+
+    def quietly_cleaned(self, results, error):
+        self.window.set_busy()
+        if error:
+            text = f"Тихая чистка не выполнена: {printable(error)}"
+        else:
+            freed = sum(r.freed for r in results or [])
+            problems = [e for r in results or [] for e in r.errors]
+            kept = [n for r in results or [] for n in r.skipped]
+            text = f"Тихо освобождено {human(freed)}"
+            if kept:
+                text += f"; оставлено: {len(kept)}"
+            if problems:
+                text += f"; ошибок: {len(problems)}"
+            if kept or problems:
+                text += ", подробности в журнале"
+        self.send_note(text)
+        if not isinstance(error, Busy):
+            self.check()  # обновить цифры после чистки
+
+    def send_note(self, text):
+        note = Notify.Notification.new("system-sweep", text, APP_ICON)
+        try:
+            note.show()
+        except GLib.Error as exc:
+            print(f"уведомление не показано: {exc.message}", file=sys.stderr)
+        self.notification = note
+
+    def notify(self, snapshot):
+        note = Notify.Notification.new("system-sweep", notification_text(snapshot), APP_ICON)
+        note.add_action("open", "Открыть", lambda *_: self.activate())
+        if "actions" in (Notify.get_server_caps() or []):
+            note.add_action("snooze", "Напомнить через неделю",
+                            lambda *_: schedule.snooze(self.paths))
+        try:
+            note.show()
+        except GLib.Error as exc:
+            print(f"уведомление не показано: {exc.message}", file=sys.stderr)
+        self.notification = note  # иначе кнопка в уведомлении перестанет работать
+
+
+def main(hidden=False):
+    try:
+        return App(Paths(home=Path.home()), hidden=hidden).run(sys.argv[:1])
+    except KeyboardInterrupt:  # Ctrl+C в терминале: обычный выход
+        return 0

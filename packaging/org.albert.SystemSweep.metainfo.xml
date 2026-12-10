@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.albert.SystemSweep</id>
+  <name>system-sweep</name>
+  <summary>Suggests what can be cleaned up on the system</summary>
+  <summary xml:lang="ru">Подсказывает, что можно почистить в системе</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>A tray icon that checks the system once a day and lists what can be cleaned: old pacman packages, yay cache, core dumps, the journal, orphaned packages, the trash. Nothing is deleted without confirmation.</p>
+    <p xml:lang="ru">Значок в трее раз в день проверяет систему и показывает, что можно почистить: старые пакеты pacman, кэш yay, дампы, журнал, пакеты-сироты, корзину. Без подтверждения ничего не удаляется.</p>
+  </description>
+  <url type="homepage">https://github.com/AlbertChereshko/system-sweep</url>
+  <developer id="io.github.albertchereshko"><name>Albert Chereshko</name></developer>
+  <screenshots>
+    <screenshot type="default"><image type="source">https://raw.githubusercontent.com/AlbertChereshko/system-sweep/main/docs/img/window.png</image></screenshot>
+    <screenshot><image type="source">https://raw.githubusercontent.com/AlbertChereshko/system-sweep/main/docs/img/confirm.png</image></screenshot>
+    <screenshot><image type="source">https://raw.githubusercontent.com/AlbertChereshko/system-sweep/main/docs/img/folders.png</image></screenshot>
+    <screenshot><image type="source">https://raw.githubusercontent.com/AlbertChereshko/system-sweep/main/docs/img/settings.png</image></screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1"/>
+  <launchable type="desktop-id">org.albert.SystemSweep.desktop</launchable>
+  <provides><binary>system-sweep</binary></provides>
+  <releases><release version="0.1.0" date="2026-12-06"/></releases>
+</component>
