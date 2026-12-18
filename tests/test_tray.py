@@ -1,3 +1,4 @@
+import os
 import shutil
 import unittest
 from unittest import mock
@@ -327,6 +328,165 @@ class Window(FakeSystem):
             present.assert_not_called()
             self.app.do_activate()
             present.assert_called_once()
+
+
+    NAME = "Снимок экрана от 2026-11-08 23-01-52.png"
+
+    def order_fixture(self):
+        self.page = self.window.order
+        self.shot = self.paths.home / "Изображения/Снимки экрана" / self.NAME
+        self.shot.parent.mkdir(parents=True)
+        self.shot.write_bytes(b"png")
+        # «Свежесть» в тестах отключена: у только что созданных файлов она настоящая.
+        patch = mock.patch.object(tray.organizer, "FRESH", -10**9)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.page.scan()
+
+    def test_scan_lists_rule_and_preselects_it(self):
+        self.order_fixture()
+        self.assertEqual(self.page.checked, {"screens"})
+        self.assertIn("Можно разложить: 1 шт.", self.page.summary.get_text())
+        self.assertTrue(self.page.move_button.get_sensitive())
+        self.assertFalse(self.page.undo_button.get_sensitive())
+
+    def test_move_asks_first_and_cancel_moves_nothing(self):
+        self.order_fixture()
+        self.dialog(Gtk.ResponseType.CANCEL)
+        self.page.ask_move()
+        self.assertTrue(self.shot.exists())
+        self.assertFalse(self.window.busy)
+
+    def test_move_then_undo(self):
+        self.order_fixture()
+        self.dialog(Gtk.ResponseType.ACCEPT)
+        with mock.patch.object(self.window, "message") as message:
+            self.page.ask_move()
+            self.assertFalse(self.shot.exists())
+            self.assertEqual(message.call_args.args[0], "Готово")
+            self.assertTrue(self.page.undo_button.get_sensitive())
+            self.assertIn("Последний перенос", self.page.last.get_text())
+            self.page.ask_undo()
+        self.assertTrue(self.shot.exists())
+        self.assertFalse(self.page.undo_button.get_sensitive())
+
+    def test_undo_cancel_keeps_files_moved(self):
+        self.order_fixture()
+        self.dialog(Gtk.ResponseType.ACCEPT)
+        with mock.patch.object(self.window, "message"):
+            self.page.ask_move()
+        self.dialog(Gtk.ResponseType.CANCEL)
+        self.page.ask_undo()
+        self.assertFalse(self.shot.exists())
+
+    def test_buttons_wait_while_busy(self):
+        self.order_fixture()
+        self.window.set_busy("Чищу…")
+        self.assertFalse(self.page.move_button.get_sensitive())
+        self.assertFalse(self.page.recheck.get_sensitive())
+        self.window.set_busy()
+        self.assertTrue(self.page.move_button.get_sensitive())
+
+    def test_unchecking_disables_move(self):
+        self.order_fixture()
+        self.page.checked.clear()
+        self.page.refresh_controls()
+        self.assertFalse(self.page.move_button.get_sensitive())
+
+    def test_order_notice_only_over_limit_and_not_too_often(self):
+        self.order_fixture()
+        seen = []
+        with mock.patch.object(self.app, "notify_order", seen.append):
+            self.app.order_checked(5, None)             # меньше порога 30
+            self.assertEqual(seen, [])
+            self.app.order_checked(31, None)
+            self.app.order_checked(40, None)            # слишком скоро после прошлого
+        self.assertEqual(seen, [31])
+
+    def test_order_notice_respects_snooze_and_limit_setting(self):
+        self.order_fixture()
+        seen = []
+        schedule.set_order_limit(self.paths, 10)
+        schedule.order_snooze(self.paths)
+        with mock.patch.object(self.app, "notify_order", seen.append):
+            self.app.order_checked(50, None)
+        self.assertEqual(seen, [])
+        schedule.save(self.paths, order_snooze_until=0)
+        with mock.patch.object(self.app, "notify_order", seen.append):
+            self.app.order_checked(12, None)
+        self.assertEqual(seen, [12])
+
+    def test_order_check_error_is_quiet_and_counts_as_checked(self):
+        self.order_fixture()
+        with mock.patch.object(self.app, "notify_order") as notify:
+            self.app.order_checked(None, OSError("нет прав"))
+        notify.assert_not_called()
+        self.assertFalse(schedule.order_due(self.paths))
+
+    def test_startup_check_runs_order_check_once_a_day(self):
+        self.order_fixture()
+        schedule.save(self.paths, order_checked=0)
+        with mock.patch.object(self.app, "check_order") as check:
+            self.app.checked(self.app.snapshot, None, True)
+            check.assert_called_once()
+        schedule.save(self.paths, order_checked=tray.time.time())
+        with mock.patch.object(self.app, "check_order") as check:
+            self.app.checked(self.app.snapshot, None, True)
+            check.assert_not_called()
+
+    def test_show_order_switches_tab(self):
+        self.order_fixture()
+        self.window.notebook.set_current_page(0)
+        with mock.patch.object(self.window, "present"):
+            self.window.show_order()
+        self.assertEqual(self.window.notebook.get_current_page(), 1)
+
+    def test_trash_rows_unchecked_and_button_waits_for_check(self):
+        self.order_fixture()
+        old = tray.time.time() - 10 * 86400
+        junk = self.paths.home / "old.bak"
+        junk.write_bytes(b"x")
+        os.utime(junk, (old, old))
+        self.page.scan()
+        self.assertEqual(self.page.trash_checked, set())
+        self.assertFalse(self.page.trash_button.get_sensitive())
+        self.page.trash_toggled(Gtk.CheckButton(active=True), "junk")
+        self.assertTrue(self.page.trash_button.get_sensitive())
+
+    def test_trash_asks_first_then_undo(self):
+        self.order_fixture()
+        old = tray.time.time() - 10 * 86400
+        junk = self.paths.home / "old.bak"
+        junk.write_bytes(b"x")
+        os.utime(junk, (old, old))
+        self.page.scan()
+        self.page.trash_checked = {"junk"}
+        self.dialog(Gtk.ResponseType.CANCEL)
+        self.page.ask_trash()
+        self.assertTrue(junk.exists())
+        self.dialog(Gtk.ResponseType.ACCEPT)
+        with mock.patch.object(self.window, "message") as message:
+            self.page.ask_trash()
+            self.assertFalse(junk.exists())
+            self.assertIn("Положено в корзину: 1", message.call_args.args[1])
+            self.assertTrue(self.page.undo_button.get_sensitive())
+            self.page.ask_undo()
+        self.assertTrue(junk.exists())
+
+    def test_trash_nothing_checked_in_new_scan(self):
+        self.order_fixture()
+        self.page.trash_checked = {"junk"}
+        self.page.scan()
+        self.assertEqual(self.page.trash_checked, set())
+
+    def test_first_look_scans_once(self):
+        self.order_fixture()
+        self.page.looked = False
+        with mock.patch.object(self.page, "scan") as scan:
+            self.page.first_look()
+            self.page.looked = True
+            self.page.first_look()
+        scan.assert_called_once()
 
 
 if __name__ == "__main__":

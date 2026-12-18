@@ -13,6 +13,8 @@ SNOOZE_FOR = 7 * 24 * 3600  # «Напомнить через неделю»
 UPDATES_REMIND_EVERY = 7 * 24 * 3600  # об одних только обновлениях напоминаем раз в неделю
 FLATPAK_EVERY = 20 * 3600  # автообновление flatpak раз в день (запас на сдвиг времени запуска)
 LIMIT_DEFAULT_GB, LIMIT_MIN_GB, LIMIT_MAX_GB = 2.0, 0.5, 100.0
+ORDER_REMIND_EVERY = 44 * 3600  # о порядке в папках напоминаем раз в два дня (с запасом)
+ORDER_DEFAULT, ORDER_MIN, ORDER_MAX = 30, 5, 1000
 DESKTOP_NAME = "system-sweep.desktop"
 SYSTEM_AUTOSTART = "/etc/xdg/autostart/" + DESKTOP_NAME
 PROJECT = Path(__file__).resolve().parent.parent
@@ -69,9 +71,9 @@ def health_remind_due(paths, health, clock=None):
     return age is None or age >= every
 
 
-def snoozed(paths, clock=None):
+def snoozed(paths, clock=None, key="snooze_until"):
     """Пользователь попросил не напоминать до указанного времени."""
-    until = load(paths).get("snooze_until")
+    until = load(paths).get(key)
     if isinstance(until, bool) or not isinstance(until, (int, float)) or not math.isfinite(until):
         return False
     clock = clock if clock is not None else time.time()
@@ -82,6 +84,37 @@ def snoozed(paths, clock=None):
 def snooze(paths, clock=None):
     clock = clock if clock is not None else time.time()
     save(paths, snooze_until=clock + SNOOZE_FOR)
+
+
+def order_due(paths, clock=None):
+    """Порядок в папках смотрим раз в сутки."""
+    age = _age(paths, "order_checked", clock if clock is not None else time.time())
+    return age is None or age >= CHECK_EVERY
+
+
+def order_remind_due(paths, clock=None):
+    clock = clock if clock is not None else time.time()
+    if snoozed(paths, clock, "order_snooze_until"):
+        return False
+    age = _age(paths, "order_reminded", clock)
+    return age is None or age >= ORDER_REMIND_EVERY
+
+
+def order_snooze(paths, clock=None):
+    clock = clock if clock is not None else time.time()
+    save(paths, order_snooze_until=clock + SNOOZE_FOR)
+
+
+def order_limit(paths):
+    """Сколько новых файлов должно набраться для напоминания; испорченное значение заменяется."""
+    value = load(paths).get("order_limit")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return ORDER_DEFAULT
+    return int(min(max(value, ORDER_MIN), ORDER_MAX))
+
+
+def set_order_limit(paths, count):
+    save(paths, order_limit=int(min(max(count, ORDER_MIN), ORDER_MAX)))
 
 
 def limit_gb(paths):

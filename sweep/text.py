@@ -11,6 +11,13 @@ def human(size):
     return f"{size:.1f} ГБ".replace(".", ",")
 
 
+def plural(count, one, few, many):
+    """«1 файл», «2 файла», «5 файлов»."""
+    if count % 100 in range(11, 15):
+        return many
+    return {1: one, 2: few, 3: few, 4: few}.get(count % 10, many)
+
+
 def printable(text):
     """Имя файла не должно стирать или подделывать строки списка."""
     return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii")
