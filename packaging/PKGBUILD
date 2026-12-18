@@ -1,7 +1,7 @@
 # Maintainer: Albert Chereshko
 # Сборка из папки проекта (без AUR):  cd packaging && makepkg -f
 pkgname=system-sweep
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc='Tray app that checks the system daily and suggests what can be cleaned up'
 arch=('any')
@@ -9,7 +9,7 @@ url='https://github.com/AlbertChereshko/system-sweep'
 license=('MIT')
 depends=('python' 'python-gobject' 'glib2' 'gtk3' 'hicolor-icon-theme' 'libappindicator' 'libnotify' 'polkit' 'pacman-contrib')
 optdepends=('yay: cleaning the yay cache and counting AUR updates'
-            'flatpak: counting flatpak updates')
+            'flatpak: counting and optional daily auto-update of flatpak apps')
 
 # namcap E «File referenced in startdir» ожидаем: пакет собирается из папки проекта, не из source=().
 _root="$(realpath "$startdir/..")"

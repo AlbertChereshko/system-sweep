@@ -84,6 +84,26 @@ class Window(FakeSystem):
         self.assertEqual(len(self.health_notes), 1)
         self.assertIn("warning", self.window.health_label.get_style_context().list_classes())
 
+    def test_flatpak_auto_only_when_enabled_and_once_a_day(self):
+        updated = []
+        self.app.flatpak_job = lambda: updated.append(1) or 1
+        with mock.patch.object(self.app, "metered", return_value=False), \
+                mock.patch.object(self.app, "send_note"):
+            self.app.health_ready(health.Health(flatpak=1), None, True)
+            self.assertEqual(updated, [])  # галочки нет
+            schedule.set_flatpak_auto(self.paths, True)
+            self.app.health_ready(health.Health(flatpak=1), None, True)
+            self.app.health_ready(health.Health(flatpak=1), None, True)
+        self.assertEqual(updated, [1])
+
+    def test_flatpak_auto_waits_on_metered_network(self):
+        updated = []
+        self.app.flatpak_job = lambda: updated.append(1) or 1
+        schedule.set_flatpak_auto(self.paths, True)
+        with mock.patch.object(self.app, "metered", return_value=True):
+            self.app.health_ready(health.Health(flatpak=2), None, True)
+        self.assertEqual(updated, [])
+
     def test_trend_and_hint_follow_history(self):
         self.assertFalse(self.window.trend.get_visible())  # истории ещё нет
         self.assertFalse(self.window.hint.get_visible())

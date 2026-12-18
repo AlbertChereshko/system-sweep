@@ -143,6 +143,52 @@ class UpdateCommand(unittest.TestCase):
         self.assertIsNone(health.terminal_command(nothing))
 
 
+class FlatpakAuto(unittest.TestCase):
+    def runner(self, pending, update=(0, "Updating...\nChanges complete.\n", "")):
+        calls = []
+
+        def run(*cmd, timeout=0):
+            calls.append(cmd)
+            if cmd[:2] == ("flatpak", "remote-ls"):
+                return 0, "".join(f"app.{n}\n" for n in range(pending)), ""
+            if cmd[:2] == ("flatpak", "update"):
+                return update
+            raise AssertionError(f"неожиданная команда: {cmd}")
+        return run, calls
+
+    def test_updates_only_flatpak_without_questions(self):
+        run, calls = self.runner(2)
+        self.assertEqual(health.flatpak_auto_update(run, everything), 2)
+        self.assertEqual(calls[-1], ("flatpak", "update", "-y", "--noninteractive"))
+        self.assertFalse(any("uninstall" in cmd for cmd in calls))
+        self.assertFalse(any(cmd[0] in ("yay", "pacman", "sudo") for cmd in calls))
+
+    def test_nothing_pending_runs_no_update(self):
+        run, calls = self.runner(0)
+        self.assertEqual(health.flatpak_auto_update(run, everything), 0)
+        self.assertEqual(len(calls), 1)
+
+    def test_no_flatpak_runs_nothing(self):
+        run, calls = self.runner(3)
+        self.assertEqual(health.flatpak_auto_update(run, nothing), 0)
+        self.assertEqual(calls, [])
+
+    def test_failure_is_reported(self):
+        run, _ = self.runner(1, update=(1, "", "error: Unable to connect\n"))
+        with self.assertRaisesRegex(RuntimeError, "Unable to connect"):
+            health.flatpak_auto_update(run, everything)
+
+    def test_log_event_written_and_not_fatal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = Paths(home=Path(tmp))
+            health.log_event(paths, event="flatpak_update", updated=2)
+            entry = json.loads(paths.log.read_text().splitlines()[-1])
+            self.assertEqual((entry["event"], entry["updated"]), ("flatpak_update", 2))
+            paths.log.unlink()
+            paths.log.mkdir()  # запись невозможна: тихо пропускаем
+            health.log_event(paths, event="flatpak_update", updated=1)
+
+
 class Reminder(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -158,6 +204,20 @@ class Reminder(unittest.TestCase):
         schedule.save(self.paths, health_reminded=10 * DAY)
         self.assertFalse(schedule.health_remind_due(self.paths, state, 12 * DAY))
         self.assertTrue(schedule.health_remind_due(self.paths, state, 17 * DAY))
+
+    def test_flatpak_auto_off_by_default_then_daily(self):
+        self.assertFalse(schedule.flatpak_auto_due(self.paths, 10 * DAY))
+        schedule.set_flatpak_auto(self.paths, True)
+        self.assertTrue(schedule.flatpak_auto_due(self.paths, 10 * DAY))
+        schedule.save(self.paths, flatpak_updated=10 * DAY)
+        self.assertFalse(schedule.flatpak_auto_due(self.paths, 10 * DAY + 3600))
+        self.assertTrue(schedule.flatpak_auto_due(self.paths, 11 * DAY))
+        schedule.set_flatpak_auto(self.paths, False)
+        self.assertFalse(schedule.flatpak_auto_due(self.paths, 30 * DAY))
+
+    def test_flatpak_auto_garbage_is_off(self):
+        schedule.save(self.paths, flatpak_auto="yes")
+        self.assertFalse(schedule.flatpak_auto_enabled(self.paths))
 
     def test_reboot_daily(self):
         state = health.Health(reboot=True)

@@ -354,6 +354,7 @@ class App(Gtk.Application):
         self.hidden = hidden  # первый запуск без окна, например из автозапуска
         self.paths, self.scan_job, self.elevated = paths, scan_job, elevated
         self.health_job = health_job
+        self.flatpak_job = health.flatpak_auto_update
         self.snapshot = None
         self.health = None
         self.health_busy = False
@@ -466,9 +467,17 @@ class App(Gtk.Application):
                            "уведомлением; при идущей сборке откладывается.", max_width_chars=48)
         quiet_note.get_style_context().add_class("dim-label")
         quiet_note.set_margin_start(24)
+        flatpak = Gtk.CheckButton(label="Обновлять flatpak сам раз в день")
+        flatpak.set_active(schedule.flatpak_auto_enabled(self.paths))
+        flatpak_note = label("Только приложения flatpak, без вопросов, не на лимитном трафике. "
+                             "Итог приходит уведомлением и пишется в журнал. Пакеты pacman и AUR "
+                             "по-прежнему обновляете вы кнопкой «Обновить…».", max_width_chars=48)
+        flatpak_note.get_style_context().add_class("dim-label")
+        flatpak_note.set_margin_start(24)
         box = dialog.get_content_area()
         box.set_spacing(8)
-        for child in (row, note, Gtk.Separator(), quiet, quiet_row, quiet_note):
+        for child in (row, note, Gtk.Separator(), quiet, quiet_row, quiet_note,
+                      Gtk.Separator(), flatpak, flatpak_note):
             child.set_margin_start(12)
             child.set_margin_end(12)
             box.pack_start(child, False, False, 0)
@@ -478,6 +487,7 @@ class App(Gtk.Application):
         if answer == Gtk.ResponseType.OK:
             schedule.set_limit_gb(self.paths, spin.get_value())
             schedule.set_quiet(self.paths, quiet.get_active(), quiet_spin.get_value())
+            schedule.set_flatpak_auto(self.paths, flatpak.get_active())
         dialog.destroy()
 
     def show_total(self, snapshot, error=False):
@@ -542,9 +552,35 @@ class App(Gtk.Application):
             return
         self.health = state
         self.health_item.set_label(health.summary(state))
+        if notify and state.flatpak and schedule.flatpak_auto_due(self.paths) \
+                and not self.metered():
+            self.update_flatpak()
+            return  # после обновления проверка повторится, напоминание решится там
         if notify and schedule.health_remind_due(self.paths, state):
             schedule.save(self.paths, health_reminded=time.time())
             self.notify_health(state)
+
+    def metered(self):
+        """Лимитный трафик (раздача с телефона): автообновление ждёт обычной сети."""
+        monitor = Gio.NetworkMonitor.get_default()
+        return monitor.get_network_metered() or not monitor.get_network_available()
+
+    def update_flatpak(self):
+        """Единственное, что приложение обновляет само: flatpak, по галочке в настройках."""
+        schedule.save(self.paths, flatpak_updated=time.time())
+        self.health_busy = True
+        self.health_item.set_label("Обновляю flatpak…")
+        work(self.flatpak_job, self.flatpak_updated)
+
+    def flatpak_updated(self, count, error):
+        self.health_busy = False
+        if error:
+            health.log_event(self.paths, event="flatpak_update", error=printable(error))
+            self.send_note(f"Flatpak не обновлён: {printable(error)}")
+        elif count:
+            health.log_event(self.paths, event="flatpak_update", updated=count)
+            self.send_note(f"Flatpak обновлён: {count}")
+        self.check_health(notify=True)  # новые цифры; flatpak второй раз не тронет: отметка на сутки
 
     def run_update(self):
         """Терминал с yay и flatpak. Сами мы ничего не обновляем: вопросы видит пользователь."""
