@@ -1,7 +1,7 @@
 # Maintainer: Albert Chereshko
 # Сборка из папки проекта (без AUR):  cd packaging && makepkg -f
 pkgname=system-sweep
-pkgver=0.4.0
+pkgver=0.5.0
 pkgrel=1
 pkgdesc='Tray app that checks the system daily and suggests what can be cleaned up'
 arch=('any')
@@ -9,7 +9,9 @@ url='https://github.com/AlbertChereshko/system-sweep'
 license=('MIT')
 depends=('python' 'python-gobject' 'glib2' 'gtk3' 'hicolor-icon-theme' 'libappindicator' 'libnotify' 'polkit' 'pacman-contrib')
 optdepends=('yay: cleaning the yay cache and counting AUR updates'
-            'flatpak: counting and optional daily auto-update of flatpak apps')
+            'flatpak: counting and optional daily auto-update of flatpak apps'
+            'reflector: weekly choice of fast nearby mirrors in the nightly service'
+            'fakeroot: downloading updates ahead in the nightly service (checkupdates -d)')
 
 # namcap E «File referenced in startdir» ожидаем: пакет собирается из папки проекта, не из source=().
 _root="$(realpath "$startdir/..")"
@@ -31,6 +33,11 @@ package() {
     "$pkgdir/usr/share/applications/org.albert.SystemSweep.desktop"
   install -Dm644 packaging/system-sweep-autostart.desktop \
     "$pkgdir/etc/xdg/autostart/system-sweep.desktop"
+  # Ночное обслуживание: таймер ставится выключенным, включает его сам пользователь.
+  install -Dm644 packaging/system-sweep-nightly.service \
+    "$pkgdir/usr/lib/systemd/system/system-sweep-nightly.service"
+  install -Dm644 packaging/system-sweep-nightly.timer \
+    "$pkgdir/usr/lib/systemd/system/system-sweep-nightly.timer"
   install -Dm644 packaging/org.albert.SystemSweep.metainfo.xml \
     "$pkgdir/usr/share/metainfo/org.albert.SystemSweep.metainfo.xml"
 

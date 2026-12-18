@@ -11,7 +11,7 @@ try:
 except (ImportError, ValueError):
     HAVE_DISPLAY = False
 
-from sweep import cleaner, health, history, model, schedule
+from sweep import cleaner, health, history, model, nightly, schedule
 
 from .test_model import FakeSystem
 
@@ -96,6 +96,34 @@ class Window(FakeSystem):
             self.app.health_ready(health.Health(flatpak=1), None, True)
             self.app.health_ready(health.Health(flatpak=1), None, True)
         self.assertEqual(updated, [1])
+
+    def nightly_notes(self, result):
+        shown = []
+        self.app.nightly_load = lambda: result
+        with mock.patch.object(tray.Notify.Notification, "show", lambda note: shown.append(note)):
+            self.app.checked(model.Snapshot([]), None, True)
+            self.app.checked(model.Snapshot([]), None, True)
+        return shown
+
+    def test_nightly_result_is_announced_once(self):
+        shown = self.nightly_notes(nightly.Night(time=100, downloaded=9, freed=10**9))
+        self.assertEqual(len(shown), 1)
+        self.assertIn("скачано обновлений: 9", shown[0].get_property("body"))
+
+    def test_empty_or_skipped_night_is_quiet(self):
+        self.assertEqual(self.nightly_notes(nightly.Night(time=100)), [])
+        self.assertEqual(self.nightly_notes(nightly.Night(time=200, skipped="лимитный трафик")), [])
+        self.assertEqual(self.nightly_notes(None), [])
+
+    def test_settings_show_nightly_state(self):
+        self.dialog(Gtk.ResponseType.CANCEL)
+        with mock.patch.object(tray, "nightly_timer_state", return_value="выключено"):
+            self.app.show_settings()  # не падает и ничего не включает сам
+
+    def test_timer_state(self):
+        self.assertEqual(tray.nightly_timer_state(lambda *a, **k: (0, "enabled\n", "")), "включено")
+        self.assertEqual(tray.nightly_timer_state(lambda *a, **k: (1, "disabled\n", "")), "выключено")
+        self.assertEqual(tray.nightly_timer_state(lambda *a, **k: (1, "", "No such file")), "не установлено")
 
     def test_flatpak_auto_waits_on_metered_network(self):
         updated = []

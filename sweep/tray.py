@@ -16,7 +16,7 @@ gi.require_version("AppIndicator3", "0.1")
 gi.require_version("Notify", "0.7")
 from gi.repository import AppIndicator3, Gio, GLib, GObject, Gtk, Notify
 
-from . import health, history, organizer, schedule
+from . import health, history, nightly, organizer, schedule
 from .cleaner import (
     ROOT_ACTIONS,
     Busy,
@@ -42,6 +42,21 @@ APP_ICON = "system-sweep"       # в окне и уведомлении
 # Рядом с кодом иконки лежат, пока приложение не установлено пакетом.
 ICON_DIR = Path(__file__).resolve().parent.parent / "data" / "icons"
 TICK = 3600  # как часто смотреть, не пора ли проверять
+NIGHTLY_WORTH = 100 * 1024**2  # меньше освобождено ночью: не повод для уведомления
+NIGHTLY_TIMER = "system-sweep-nightly.timer"
+
+
+def nightly_timer_state(runner=None):
+    """Включён ли таймер ночного обслуживания. Только чтение, без пароля."""
+    from .scanner import run
+
+    try:
+        code, out, _ = (runner or run)("systemctl", "is-enabled", NIGHTLY_TIMER, timeout=10)
+    except Exception:  # noqa: BLE001  (нет systemctl, тайм-аут): просто не знаем
+        return "не удалось узнать"
+    if out.strip() == "enabled":
+        return "включено"
+    return "выключено" if code in (0, 1) and out.strip() else "не установлено"
 
 
 def work(job, done):
@@ -676,6 +691,8 @@ class App(Gtk.Application):
         self.paths, self.scan_job, self.elevated = paths, scan_job, elevated
         self.health_job = health_job
         self.flatpak_job = health.flatpak_auto_update
+        self.nightly_load = nightly.load
+        self.nightly_note = None
         self.snapshot = None
         self.health = None
         self.health_busy = False
@@ -789,8 +806,8 @@ class App(Gtk.Application):
         quiet_row.pack_start(label("Если набралось больше, ГБ:"), False, False, 0)
         quiet_row.pack_start(quiet_spin, False, False, 0)
         quiet.bind_property("active", quiet_row, "sensitive", GObject.BindingFlags.SYNC_CREATE)
-        quiet_note = label("Считается только кэш сборки yay, чистится без пароля, если он не меньше "
-                           "порога. Локальные правки в клонах AUR пропадут, -git-пакеты "
+        quiet_note = label("Считаются кэш сборки yay и кэши pip, go, npm, миниатюры; чистятся без "
+                           "пароля, если их не меньше порога. Локальные правки в клонах AUR пропадут, -git-пакеты "
                            "склонируются заново. Каждая чистка пишется в журнал и показывается "
                            "уведомлением; при идущей сборке откладывается.", max_width_chars=48)
         quiet_note.get_style_context().add_class("dim-label")
@@ -802,10 +819,20 @@ class App(Gtk.Application):
                              "по-прежнему обновляете вы кнопкой «Обновить…».", max_width_chars=48)
         flatpak_note.get_style_context().add_class("dim-label")
         flatpak_note.set_margin_start(24)
+        night = label(f"Ночное обслуживание: {nightly_timer_state()}")
+        night_note = label("Раз в сутки от root: быстрые зеркала рядом (раз в неделю), заранее "
+                           "скачанные обновления pacman, кэш пакетов (2 версии) и журнал до 200 МБ. "
+                           "Ничего не ставит и не удаляет пакеты. Включить в терминале:\n"
+                           "sudo systemctl enable --now system-sweep-nightly.timer\n"
+                           "Быстрая загрузка pacman: sudo system-sweep tune-pacman",
+                           max_width_chars=48, selectable=True)
+        night_note.get_style_context().add_class("dim-label")
+        night_note.set_margin_start(24)
         box = dialog.get_content_area()
         box.set_spacing(8)
         for child in (row, note, Gtk.Separator(), order_row, Gtk.Separator(),
-                      quiet, quiet_row, quiet_note, Gtk.Separator(), flatpak, flatpak_note):
+                      quiet, quiet_row, quiet_note, Gtk.Separator(), flatpak, flatpak_note,
+                      Gtk.Separator(), night, night_note):
             child.set_margin_start(12)
             child.set_margin_end(12)
             box.pack_start(child, False, False, 0)
@@ -858,6 +885,8 @@ class App(Gtk.Application):
         self.window.show_snapshot(snapshot, history.trend_text(self.paths),
                                   history.fast_growth_text(self.paths))
         self.show_total(snapshot)
+        if notify:
+            self.nightly_news()
         if notify and schedule.order_due(self.paths):
             self.check_order()
         if notify and schedule.quiet_enabled(self.paths) \
@@ -867,6 +896,27 @@ class App(Gtk.Application):
         if notify and should_notify(snapshot, schedule.limit_bytes(self.paths)) and schedule.remind_due(self.paths):
             schedule.save(self.paths, reminded=time.time())
             self.notify(snapshot)
+
+    def nightly_news(self):
+        """Итог ночного обслуживания (root пишет его в /var/lib/system-sweep), один раз."""
+        result = self.nightly_load()
+        if result is None:
+            return
+        seen = schedule.load(self.paths).get("nightly_seen")
+        if isinstance(seen, (int, float)) and result.time <= seen:
+            return
+        schedule.save(self.paths, nightly_seen=result.time)
+        # Пропуск из-за лимитного трафика и пустая ночь не стоят уведомления.
+        if result.skipped or not (result.downloaded or result.freed >= NIGHTLY_WORTH or result.errors):
+            return
+        note = Notify.Notification.new("system-sweep", nightly.text(result), APP_ICON)
+        if result.downloaded and "actions" in (Notify.get_server_caps() or []):
+            note.add_action("update", "Обновить…", lambda *_: self.run_update())
+        try:
+            note.show()
+        except GLib.Error as exc:
+            print(f"уведомление не показано: {exc.message}", file=sys.stderr)
+        self.nightly_note = note  # иначе кнопка в уведомлении перестанет работать
 
     def check_health(self, notify=False):
         """Обновления, перезагрузка, службы. Идёт отдельно от проверки диска: нужна сеть."""

@@ -1,0 +1,19 @@
+[Unit]
+Description=system-sweep: ночное обслуживание (зеркала, скачать обновления, кэш пакетов, журнал)
+Documentation=https://github.com/AlbertChereshko/system-sweep
+Wants=network-online.target
+After=network-online.target
+# Не повторять бесконечно: три попытки за два часа.
+StartLimitIntervalSec=2h
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/system-sweep nightly
+# Не скачалось (нет сети, зеркало молчит): ещё раз через 15 минут.
+Restart=on-failure
+RestartSec=15min
+TimeoutStartSec=1h
+Nice=19
+IOSchedulingClass=idle
+PrivateTmp=true

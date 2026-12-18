@@ -30,8 +30,8 @@ ROOT_ACTIONS = {
 
 CLEANABLE = (*ROOT_ACTIONS, *USER_KEYS)
 # Тихая чистка без показа списка: только то, что чистится без пароля и пересоберётся само.
-# Кэш пакетов pacman лежит под root, поэтому сюда не входит.
-QUIET_KEYS = ("yay",)
+# Кэш пакетов pacman лежит под root, его чистит ночное обслуживание (sweep/nightly.py).
+QUIET_KEYS = ("yay", "dev")
 PACKAGE_NAME = re.compile(r"[a-z0-9@_+][a-z0-9@._+-]*")
 HELPER = Path(__file__).with_name("root_helper.py")
 

@@ -286,6 +286,11 @@ class Quiet(CleanBase):
         self.assertFalse(cached.exists())
         self.assertEqual(self.entries()[0]["source"], "quiet")
 
+    def test_dev_caches_are_quiet_but_trash_is_not(self):
+        dev = cleaner.Step("dev", "Кэши pip, go, npm, миниатюры", 100, False, targets=["/x"])
+        trash = cleaner.Step("trash", "Корзина", 100, False, targets=["/y"])
+        self.assertEqual(cleaner.quiet_steps([dev, trash], 0), [dev])
+
     def test_root_steps_are_never_quiet(self):
         root = cleaner.Step("pacman", "Старые пакеты pacman", 10**9, True, targets=["/x"])
         self.assertEqual(cleaner.quiet_steps([root], 0), [])

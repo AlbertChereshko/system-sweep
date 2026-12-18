@@ -173,11 +173,19 @@ def report(health):
     return "\n".join(lines)
 
 
+# yay без лишних пауз: sudo не истекает посреди долгой сборки, меню чистки и сравнения
+# не спрашиваются, зависимости сборки убираются после. Итоговое «Приступить?» остаётся.
+YAY = "yay --sudoloop --answerclean None --answerdiff None --removemake"
+# Сироты: pacman сам покажет список и спросит [Y/n]; нет сирот, нет и вопроса.
+ORPHANS = 'o=$(pacman -Qdtq); [ -z "$o" ] || sudo pacman -Rns $o'
+
+
 def update_steps(have=shutil.which):
-    """Команды обновления по порядку: система, потом flatpak и его неиспользуемые части."""
-    steps = ["yay" if have("yay") else "sudo pacman -Syu"]
+    """Команды обновления по порядку: система, flatpak и его неиспользуемые части, сироты."""
+    steps = [YAY if have("yay") else "sudo pacman -Syu"]
     if have("flatpak"):
         steps += ["flatpak update", "flatpak uninstall --unused"]
+    steps.append(ORPHANS)
     return steps
 
 

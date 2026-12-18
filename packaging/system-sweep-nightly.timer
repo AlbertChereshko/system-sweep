@@ -1,0 +1,11 @@
+[Unit]
+Description=system-sweep: ночное обслуживание раз в сутки
+
+[Timer]
+OnCalendar=*-*-* 03:30
+# Ноутбук ночью выключен: запуск после включения, но не сразу, чтобы не мешать входу.
+Persistent=true
+RandomizedDelaySec=20min
+
+[Install]
+WantedBy=timers.target
