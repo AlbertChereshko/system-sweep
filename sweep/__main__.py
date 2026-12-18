@@ -122,6 +122,19 @@ def autostart(args, home):
     return 0
 
 
+def health_cmd(args, check=None):
+    from . import health
+
+    state = (check or health.check)()
+    if args.as_json:
+        print(json.dumps({**asdict(state), "updates": state.updates}, ensure_ascii=False, indent=2))
+    else:
+        print(health.report(state))
+        if state.updates:
+            print("\nОбновить в терминале: " + "; ".join(health.update_steps()))
+    return 0
+
+
 def parser():
     top = argparse.ArgumentParser(prog="system-sweep", description=__doc__)
     top.add_argument("--version", action="version", version=f"system-sweep {__version__}")
@@ -135,6 +148,8 @@ def parser():
     sub.add_argument("--json", dest="as_json", action="store_true", help="результат в JSON (вопрос уходит в stderr)")
     tray = commands.add_parser("tray", help="значок в трее и окно со списком")
     tray.add_argument("--hidden", action="store_true", help="не показывать окно при запуске")
+    upd = commands.add_parser("health", help="обновления, нужна ли перезагрузка, упавшие службы")
+    upd.add_argument("--json", dest="as_json", action="store_true", help="вывод в JSON")
     auto = commands.add_parser("autostart", help="запуск трея при входе в систему")
     auto.add_argument("--remove", action="store_true", help="убрать из автозапуска")
     return top
@@ -148,6 +163,8 @@ def main():
         return tray(hidden=args.hidden)
     if args.command == "autostart":
         return autostart(args, Path.home())
+    if args.command == "health":
+        return health_cmd(args)
     if args.command == "clean":
         return clean(args, Paths(home=Path.home()))
     items = scan()

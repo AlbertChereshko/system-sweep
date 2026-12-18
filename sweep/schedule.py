@@ -10,6 +10,7 @@ from pathlib import Path
 CHECK_EVERY = 24 * 3600   # проверка раз в сутки
 REMIND_EVERY = 20 * 3600  # об одном и том же напоминаем не чаще (запас на сдвиг времени запуска)
 SNOOZE_FOR = 7 * 24 * 3600  # «Напомнить через неделю»
+UPDATES_REMIND_EVERY = 7 * 24 * 3600  # об одних только обновлениях напоминаем раз в неделю
 LIMIT_DEFAULT_GB, LIMIT_MIN_GB, LIMIT_MAX_GB = 2.0, 0.5, 100.0
 DESKTOP_NAME = "system-sweep.desktop"
 SYSTEM_AUTOSTART = "/etc/xdg/autostart/" + DESKTOP_NAME
@@ -56,6 +57,15 @@ def remind_due(paths, clock=None):
         return False
     age = _age(paths, "reminded", clock)
     return age is None or age >= REMIND_EVERY
+
+
+def health_remind_due(paths, health, clock=None):
+    """Перезагрузка и упавшие службы: не чаще раза в 20 ч; одни обновления: раз в неделю."""
+    if not health.attention:
+        return False
+    age = _age(paths, "health_reminded", clock if clock is not None else time.time())
+    every = REMIND_EVERY if (health.reboot or health.failed) else UPDATES_REMIND_EVERY
+    return age is None or age >= every
 
 
 def snoozed(paths, clock=None):
