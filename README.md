@@ -23,7 +23,10 @@
 sudo systemctl enable --now system-sweep-nightly.timer   # ночное обслуживание
 sudo system-sweep tune-pacman                            # быстрая загрузка pacman
 system-sweep nightly --status                            # итог последней ночи
+systemctl list-timers system-sweep-nightly.timer        # проверить, что таймер включён
 ```
+
+Если таймер включён, `list-timers` покажет строку с временем ближайшего запуска (NEXT) и прошлого (LAST). Пусто или `0 timers listed`: таймер не включён, повторите `enable --now`.
 
 Почему pacman ночью не ставится сам: на Arch обновление иногда требует ручных шагов (новости на archlinux.org), и сломанная ночью графика или загрузка обнаружится только утром. Скачанные заранее пакеты ставятся быстро: качать уже нечего.
 
