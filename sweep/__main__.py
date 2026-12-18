@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -236,6 +237,34 @@ def health_cmd(args, check=None):
     return 0
 
 
+def nightly_cmd(args, run_night=None, places=None):
+    from . import nightly
+
+    places = places or nightly.Places()
+    if args.status:
+        result = nightly.load(places.result)
+        print(nightly.text(result) if result else "Ночное обслуживание ещё не запускалось.")
+        return 0
+    if os.geteuid() != 0:
+        print("Нужны права root: ночное обслуживание запускает таймер "
+              "(sudo systemctl enable --now system-sweep-nightly.timer).", file=sys.stderr)
+        return 1
+    result = (run_night or nightly.night)(places)
+    nightly.save(result, places)
+    print(nightly.text(result))
+    # Не скачалось: таймер повторит через 15 минут (Restart=on-failure в службе).
+    return 1 if "download" in result.errors else 0
+
+
+def tune_cmd(args):
+    from . import tune
+
+    if os.geteuid() != 0:
+        print("Нужны права root: sudo system-sweep tune-pacman", file=sys.stderr)
+        return 1
+    return tune.apply()
+
+
 def parser():
     top = argparse.ArgumentParser(prog="system-sweep", description=__doc__)
     top.add_argument("--version", action="version", version=f"system-sweep {__version__}")
@@ -265,6 +294,11 @@ def parser():
     tray.add_argument("--hidden", action="store_true", help="не показывать окно при запуске")
     upd = commands.add_parser("health", help="обновления, нужна ли перезагрузка, упавшие службы")
     upd.add_argument("--json", dest="as_json", action="store_true", help="вывод в JSON")
+    night = commands.add_parser("nightly", help="ночное обслуживание от root: зеркала, "
+                                "скачать обновления, кэш пакетов и журнал (ничего не ставит)")
+    night.add_argument("--status", action="store_true", help="показать итог последнего запуска")
+    commands.add_parser("tune-pacman", help="быстрая загрузка pacman: ParallelDownloads и "
+                        "DisableDownloadTimeout (покажет и спросит)")
     auto = commands.add_parser("autostart", help="запуск трея при входе в систему")
     auto.add_argument("--remove", action="store_true", help="убрать из автозапуска")
     return top
@@ -280,6 +314,10 @@ def main():
         return autostart(args, Path.home())
     if args.command == "health":
         return health_cmd(args)
+    if args.command == "nightly":
+        return nightly_cmd(args)
+    if args.command == "tune-pacman":
+        return tune_cmd(args)
     if args.command == "clean":
         return clean(args, Paths(home=Path.home()))
     if args.command == "organize":

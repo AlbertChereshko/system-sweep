@@ -124,15 +124,25 @@ class Check(unittest.TestCase):
 class UpdateCommand(unittest.TestCase):
     def test_steps_with_yay_and_flatpak(self):
         self.assertEqual(health.update_steps(everything),
-                         ["yay", "flatpak update", "flatpak uninstall --unused"])
+                         [health.YAY, "flatpak update", "flatpak uninstall --unused", health.ORPHANS])
 
     def test_steps_without_yay_and_flatpak(self):
-        self.assertEqual(health.update_steps(nothing), ["sudo pacman -Syu"])
+        self.assertEqual(health.update_steps(nothing), ["sudo pacman -Syu", health.ORPHANS])
+
+    def test_yay_does_not_stop_on_sudo_timeout_or_menus(self):
+        for flag in ("--sudoloop", "--answerclean None", "--answerdiff None"):
+            self.assertIn(flag, health.YAY)
+        self.assertNotIn("--noconfirm", health.YAY)  # «Приступить?» остаётся за человеком
+
+    def test_orphans_are_asked_by_pacman_and_skipped_when_none(self):
+        self.assertIn("pacman -Qdtq", health.ORPHANS)
+        self.assertIn("sudo pacman -Rns", health.ORPHANS)
+        self.assertNotIn("--noconfirm", health.ORPHANS)
 
     def test_ghostty_is_preferred(self):
         command = health.terminal_command(everything)
         self.assertEqual(command[:4], ["ghostty", "-e", "bash", "-c"])
-        self.assertIn("yay; flatpak update; flatpak uninstall --unused", command[4])
+        self.assertIn(health.YAY + "; flatpak update; flatpak uninstall --unused", command[4])
         self.assertIn("read -r -p", command[4])  # окно ждёт, чтобы был виден итог
 
     def test_other_terminal_when_no_ghostty(self):
