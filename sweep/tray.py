@@ -16,7 +16,7 @@ gi.require_version("AppIndicator3", "0.1")
 gi.require_version("Notify", "0.7")
 from gi.repository import AppIndicator3, Gio, GLib, GObject, Gtk, Notify
 
-from . import history, schedule
+from . import health, history, schedule
 from .cleaner import (
     ROOT_ACTIONS,
     Busy,
@@ -93,6 +93,17 @@ class Window(Gtk.ApplicationWindow):
         self.status = label(no_show_all=True)
         root.pack_start(self.status, False, False, 0)
 
+        # Обновления и здоровье системы: только показ, обновление идёт в терминале.
+        updates = Gtk.Box(spacing=8)
+        self.health_label = label("Проверяю обновления…", hexpand=True, selectable=True)
+        self.update_button = Gtk.Button(label="Обновить…",
+                                 tooltip_text="Откроет терминал с yay и flatpak; на вопросы отвечаете вы")
+        self.update_button.connect("clicked", lambda *_: app.run_update())
+        updates.pack_start(self.health_label, True, True, 0)
+        updates.pack_start(self.update_button, False, False, 0)
+        root.pack_start(updates, False, False, 0)
+        root.pack_start(Gtk.Separator(), False, False, 0)
+
         self.rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
         scroll.add(self.rows)
@@ -118,6 +129,15 @@ class Window(Gtk.ApplicationWindow):
         self.spinner.start() if self.busy else self.spinner.stop()
         self.app.busy_changed(self.busy)
         self.refresh_controls()
+
+    def show_health(self, state, error=None):
+        if error:
+            self.health_label.set_text(f"Обновления не проверены: {printable(error)}")
+        else:
+            self.health_label.set_text(health.report(state))
+        warn = bool(state and (state.reboot or state.failed))
+        context = self.health_label.get_style_context()
+        (context.add_class if warn else context.remove_class)("warning")
 
     def show_status(self, text):
         self.status.set_text(text)
@@ -329,11 +349,14 @@ class Window(Gtk.ApplicationWindow):
 
 class App(Gtk.Application):
     def __init__(self, paths, scan_job=take, elevated=elevate, app_id=APP_ID,
-                 flags=Gio.ApplicationFlags.FLAGS_NONE, hidden=False):
+                 flags=Gio.ApplicationFlags.FLAGS_NONE, hidden=False, health_job=health.check):
         super().__init__(application_id=app_id, flags=flags)
         self.hidden = hidden  # первый запуск без окна, например из автозапуска
         self.paths, self.scan_job, self.elevated = paths, scan_job, elevated
+        self.health_job = health_job
         self.snapshot = None
+        self.health = None
+        self.health_busy = False
         self.window = None
         self.notification = None
 
@@ -384,6 +407,9 @@ class App(Gtk.Application):
         self.indicator.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
         self.menu = Gtk.Menu()
         self.total_item = Gtk.MenuItem(label="Проверяю…", sensitive=False)
+        self.health_item = Gtk.MenuItem(label="Проверяю обновления…", sensitive=False)
+        self.update_item = Gtk.MenuItem(label="Обновить систему…")
+        self.update_item.connect("activate", lambda *_: self.run_update())
         open_item = Gtk.MenuItem(label="Открыть")
         open_item.connect("activate", lambda *_: self.activate())
         self.clean_item = Gtk.MenuItem(label="Очистить отмеченное…", sensitive=False)
@@ -394,8 +420,9 @@ class App(Gtk.Application):
         self.check_item.connect("activate", lambda *_: self.check())
         self.quit_item = Gtk.MenuItem(label="Выход")
         self.quit_item.connect("activate", lambda *_: self.quit())
-        for item in (self.total_item, open_item, self.clean_item, self.check_item,
-                     self.settings_item, Gtk.SeparatorMenuItem(), self.quit_item):
+        for item in (self.total_item, self.health_item, open_item, self.clean_item,
+                     self.update_item, self.check_item, self.settings_item,
+                     Gtk.SeparatorMenuItem(), self.quit_item):
             self.menu.append(item)
         self.menu.show_all()
         self.indicator.set_menu(self.menu)
@@ -474,6 +501,7 @@ class App(Gtk.Application):
     def check(self, notify=False):
         if self.window.busy:
             return
+        self.check_health(notify)
         self.window.set_busy("Проверяю…")
         work(lambda: self.scan_job(self.paths),
              lambda snapshot, error: self.checked(snapshot, error, notify))
@@ -498,6 +526,49 @@ class App(Gtk.Application):
         if notify and should_notify(snapshot, schedule.limit_bytes(self.paths)) and schedule.remind_due(self.paths):
             schedule.save(self.paths, reminded=time.time())
             self.notify(snapshot)
+
+    def check_health(self, notify=False):
+        """Обновления, перезагрузка, службы. Идёт отдельно от проверки диска: нужна сеть."""
+        if self.health_busy:
+            return
+        self.health_busy = True
+        work(self.health_job, lambda state, error: self.health_ready(state, error, notify))
+
+    def health_ready(self, state, error, notify):
+        self.health_busy = False
+        self.window.show_health(state, error)
+        if error:
+            self.health_item.set_label("Обновления не проверены")
+            return
+        self.health = state
+        self.health_item.set_label(health.summary(state))
+        if notify and schedule.health_remind_due(self.paths, state):
+            schedule.save(self.paths, health_reminded=time.time())
+            self.notify_health(state)
+
+    def run_update(self):
+        """Терминал с yay и flatpak. Сами мы ничего не обновляем: вопросы видит пользователь."""
+        command = health.terminal_command()
+        if command is None:
+            return self.window.message(
+                "Терминал не найден",
+                "Выполните в терминале по очереди:\n" + "\n".join(health.update_steps()),
+                Gtk.MessageType.INFO)
+        try:
+            Gio.Subprocess.new(command, Gio.SubprocessFlags.NONE)
+        except GLib.Error as exc:
+            self.window.message("Не удалось открыть терминал", exc.message, Gtk.MessageType.ERROR)
+
+    def notify_health(self, state):
+        note = Notify.Notification.new("system-sweep", health.summary(state), APP_ICON)
+        if "actions" in (Notify.get_server_caps() or []):
+            note.add_action("update", "Обновить", lambda *_: self.run_update())
+            note.add_action("open", "Открыть", lambda *_: self.activate())
+        try:
+            note.show()
+        except GLib.Error as exc:
+            print(f"уведомление не показано: {exc.message}", file=sys.stderr)
+        self.health_note = note  # иначе кнопки в уведомлении перестанут работать
 
     def clean_quietly(self, snapshot):
         """Единственное удаление без показа списка: включено галочкой, пишет журнал, сообщает итог."""

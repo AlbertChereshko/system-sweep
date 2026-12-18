@@ -10,7 +10,7 @@ try:
 except (ImportError, ValueError):
     HAVE_DISPLAY = False
 
-from sweep import cleaner, history, model, schedule
+from sweep import cleaner, health, history, model, schedule
 
 from .test_model import FakeSystem
 
@@ -38,7 +38,8 @@ class Window(FakeSystem):
         with mock.patch.object(tray, "work", now):
             cls.app = tray.App(tray.Paths(home=tray.Path("/nonexistent")),
                                scan_job=lambda paths: model.Snapshot([]),
-                               elevated=forbidden, app_id="local.system-sweep-tests")
+                               elevated=forbidden, app_id="local.system-sweep-tests",
+                               health_job=lambda: health.Health())
             cls.app.register(None)  # запускает startup: окно, значок, первая проверка
         cls.window = cls.app.window
 
@@ -54,12 +55,34 @@ class Window(FakeSystem):
         self.notes = []
         self.app.paths, self.app.notify = self.paths, self.notes.append
         self.app.scan_job = lambda paths: model.take(paths, self.runner, list)
+        self.health_notes = []
+        self.app.health_job = lambda: health.Health(pacman=3)
+        self.app.notify_health = self.health_notes.append
         self.app.check()
 
     def dialog(self, answer):
         patch = mock.patch.object(Gtk.Dialog, "run", return_value=answer)
         patch.start()
         self.addCleanup(patch.stop)
+
+    def test_updates_shown_in_window_and_menu(self):
+        self.assertIn("Ждут обновления: 3", self.window.health_label.get_text())
+        self.assertEqual(self.app.health_item.get_label(), "Обновлений: 3")
+
+    def test_update_opens_terminal_only_on_click(self):
+        with mock.patch.object(tray.Gio.Subprocess, "new") as spawn, \
+                mock.patch.object(tray.health, "terminal_command", return_value=["ghostty", "-e", "x"]):
+            self.app.check()
+            spawn.assert_not_called()
+            self.window.update_button.clicked()
+        spawn.assert_called_once()
+        self.assertEqual(spawn.call_args[0][0], ["ghostty", "-e", "x"])
+
+    def test_reboot_notification_once_a_day(self):
+        self.app.health_ready(health.Health(reboot=True), None, True)
+        self.app.health_ready(health.Health(reboot=True), None, True)
+        self.assertEqual(len(self.health_notes), 1)
+        self.assertIn("warning", self.window.health_label.get_style_context().list_classes())
 
     def test_trend_and_hint_follow_history(self):
         self.assertFalse(self.window.trend.get_visible())  # истории ещё нет
