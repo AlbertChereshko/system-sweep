@@ -11,6 +11,7 @@ CHECK_EVERY = 24 * 3600   # проверка раз в сутки
 REMIND_EVERY = 20 * 3600  # об одном и том же напоминаем не чаще (запас на сдвиг времени запуска)
 SNOOZE_FOR = 7 * 24 * 3600  # «Напомнить через неделю»
 UPDATES_REMIND_EVERY = 7 * 24 * 3600  # об одних только обновлениях напоминаем раз в неделю
+FLATPAK_EVERY = 20 * 3600  # автообновление flatpak раз в день (запас на сдвиг времени запуска)
 LIMIT_DEFAULT_GB, LIMIT_MIN_GB, LIMIT_MAX_GB = 2.0, 0.5, 100.0
 DESKTOP_NAME = "system-sweep.desktop"
 SYSTEM_AUTOSTART = "/etc/xdg/autostart/" + DESKTOP_NAME
@@ -120,6 +121,22 @@ def set_quiet(paths, enabled, gb):
 def quiet_bytes(paths):
     """Порог тихой чистки не ниже порога уведомления."""
     return int(max(quiet_gb(paths), limit_gb(paths)) * 1024**3)
+
+
+def flatpak_auto_enabled(paths):
+    """Автообновление flatpak выключено, пока пользователь не поставит галочку."""
+    return load(paths).get("flatpak_auto") is True
+
+
+def set_flatpak_auto(paths, enabled):
+    save(paths, flatpak_auto=bool(enabled))
+
+
+def flatpak_auto_due(paths, clock=None):
+    if not flatpak_auto_enabled(paths):
+        return False
+    age = _age(paths, "flatpak_updated", clock if clock is not None else time.time())
+    return age is None or age >= FLATPAK_EVERY
 
 
 def packaged(project=PROJECT):

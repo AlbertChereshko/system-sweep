@@ -4,10 +4,12 @@
 где пользователь видит вывод и сам отвечает на вопросы yay и flatpak.
 """
 
+import json
 import os
 import shlex
 import shutil
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 from .scanner import run
@@ -66,6 +68,35 @@ def flatpak_updates(runner=run):
     if code != 0:
         raise RuntimeError(err.strip() or f"flatpak remote-ls: код {code}")
     return len([line for line in _lines(out) if line != "Application ID"])
+
+
+def flatpak_auto_update(runner=run, have=shutil.which):
+    """Автообновление flatpak: только обновить, без удаления и без вопросов.
+
+    Возвращает, сколько приложений и сред обновлялось; 0, если обновлять нечего.
+    Пакеты pacman и AUR сюда не входят: их обновляет пользователь сам.
+    """
+    if not have("flatpak"):
+        return 0
+    pending = flatpak_updates(runner)
+    if not pending:
+        return 0
+    code, out, err = runner("flatpak", "update", "-y", "--noninteractive", timeout=3600)
+    if code != 0:
+        lines = _lines(err) or _lines(out)
+        raise RuntimeError(lines[-1] if lines else f"flatpak update: код {code}")
+    return pending
+
+
+def log_event(paths, **entry):
+    """Строка в общий журнал. Сбой записи не мешает работе: обновление уже прошло."""
+    entry = {"time": datetime.now().astimezone().isoformat(timespec="seconds"), **entry}
+    try:
+        paths.log.parent.mkdir(parents=True, exist_ok=True)
+        with open(paths.log, "a", encoding="utf-8", errors="backslashreplace") as journal:
+            journal.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
 
 
 def reboot_needed(release=None, modules=MODULES):
