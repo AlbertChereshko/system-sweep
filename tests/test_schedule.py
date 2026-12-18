@@ -63,6 +63,37 @@ class Schedule(unittest.TestCase):
         schedule.save(Paths(home=Path("/proc/nonexistent")), checked=1)
 
 
+class OrderSchedule(Schedule):
+    def test_due_daily(self):
+        self.assertTrue(schedule.order_due(self.paths, clock=1000 * DAY))
+        schedule.save(self.paths, order_checked=1000 * DAY)
+        self.assertFalse(schedule.order_due(self.paths, clock=1000 * DAY + 3600))
+        self.assertTrue(schedule.order_due(self.paths, clock=1001 * DAY))
+
+    def test_remind_every_two_days_and_snooze(self):
+        now = 1000 * DAY
+        self.assertTrue(schedule.order_remind_due(self.paths, now))
+        schedule.save(self.paths, order_reminded=now)
+        self.assertFalse(schedule.order_remind_due(self.paths, now + DAY))
+        self.assertTrue(schedule.order_remind_due(self.paths, now + 2 * DAY))
+        schedule.order_snooze(self.paths, now + 2 * DAY)
+        self.assertFalse(schedule.order_remind_due(self.paths, now + 4 * DAY))
+        self.assertTrue(schedule.order_remind_due(self.paths, now + 10 * DAY))
+
+    def test_snooze_is_separate_from_cleaning_reminders(self):
+        schedule.order_snooze(self.paths, 1000 * DAY)
+        self.assertTrue(schedule.remind_due(self.paths, 1000 * DAY))
+
+    def test_limit_default_clamped_garbage(self):
+        self.assertEqual(schedule.order_limit(self.paths), 30)
+        schedule.set_order_limit(self.paths, 1)
+        self.assertEqual(schedule.order_limit(self.paths), schedule.ORDER_MIN)
+        schedule.set_order_limit(self.paths, 45)
+        self.assertEqual(schedule.order_limit(self.paths), 45)
+        schedule.save(self.paths, order_limit="много")
+        self.assertEqual(schedule.order_limit(self.paths), 30)
+
+
 class Autostart(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

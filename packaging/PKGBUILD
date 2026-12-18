@@ -1,7 +1,7 @@
 # Maintainer: Albert Chereshko
 # Сборка из папки проекта (без AUR):  cd packaging && makepkg -f
 pkgname=system-sweep
-pkgver=0.3.0
+pkgver=0.4.0
 pkgrel=1
 pkgdesc='Tray app that checks the system daily and suggests what can be cleaned up'
 arch=('any')

@@ -16,7 +16,7 @@ gi.require_version("AppIndicator3", "0.1")
 gi.require_version("Notify", "0.7")
 from gi.repository import AppIndicator3, Gio, GLib, GObject, Gtk, Notify
 
-from . import health, history, schedule
+from . import health, history, organizer, schedule
 from .cleaner import (
     ROOT_ACTIONS,
     Busy,
@@ -34,7 +34,7 @@ from .model import (
     targets_text,
 )
 from .scanner import Paths, big_folders
-from .text import describe, human, printable
+from .text import SHOWN, describe, human, plural, printable
 
 APP_ID = "org.albert.SystemSweep"
 ICON = "system-sweep-symbolic"  # в трее
@@ -61,6 +61,316 @@ def label(text="", **props):
     return widget
 
 
+def short(path, home):
+    """Путь для списка: «~/Архив/…» вместо полного."""
+    try:
+        return "~/" + str(Path(path).relative_to(home))
+    except ValueError:
+        return printable(path)
+
+
+class OrderPage(Gtk.Box):
+    """Вкладка «Порядок в папках». Двигает файлы только после диалога со списком."""
+
+    def __init__(self, window):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
+        self.win = window
+        self.plan = None
+        self.trash_items = []
+        self.trash_checked = set()
+        self.checked = set()
+        self.looked = False
+        self.summary = label("Откройте вкладку, чтобы посмотреть папки.", hexpand=True)
+        self.pack_start(self.summary, False, False, 0)
+        self.rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroll.add(self.rows)
+        self.pack_start(scroll, True, True, 0)
+        self.last = label()
+        self.last.get_style_context().add_class("dim-label")
+        self.pack_start(self.last, False, False, 0)
+        bottom = Gtk.Box(spacing=8)
+        self.recheck = Gtk.Button(label="Проверить")
+        self.recheck.connect("clicked", lambda *_: self.scan())
+        self.undo_button = Gtk.Button(label="Откатить последний")
+        self.undo_button.connect("clicked", lambda *_: self.ask_undo())
+        self.move_button = Gtk.Button(label="Переместить…")
+        self.move_button.get_style_context().add_class("suggested-action")
+        self.move_button.connect("clicked", lambda *_: self.ask_move())
+        self.trash_button = Gtk.Button(label="В корзину…")
+        self.trash_button.set_tooltip_text("Не навсегда: файлы можно достать из корзины или откатить")
+        self.trash_button.connect("clicked", lambda *_: self.ask_trash())
+        bottom.pack_start(self.recheck, False, False, 0)
+        bottom.pack_end(self.move_button, False, False, 0)
+        bottom.pack_end(self.trash_button, False, False, 0)
+        bottom.pack_end(self.undo_button, False, False, 0)
+        self.pack_start(bottom, False, False, 0)
+
+    def first_look(self):
+        if not self.looked:
+            self.scan()
+
+    def refresh_controls(self):
+        idle = not self.win.busy
+        self.recheck.set_sensitive(idle)
+        self.move_button.set_sensitive(idle and bool(self.checked))
+        self.trash_button.set_sensitive(idle and bool(self.trash_checked))
+        self.undo_button.set_sensitive(idle and self.last_info() is not None)
+
+    def last_info(self):
+        try:
+            return organizer.last_info(self.win.app.paths)
+        except OSError:
+            return None
+
+    def scan(self):
+        self.looked = True
+        self.win.set_busy("Смотрю папки…")
+        paths = self.win.app.paths
+
+        def job():
+            plan = organizer.build_plan(paths, everything=True)
+            kinds = list(organizer.TRASH_KINDS)
+            return plan, organizer.build_trash_plan(paths, kinds, plan=plan)
+
+        work(job, self.scanned)
+
+    def scanned(self, found, error):
+        self.win.set_busy()
+        if error:
+            self.summary.set_text(f"Не удалось посмотреть папки: {printable(error)}")
+            return
+        plan, self.trash_items = found
+        self.trash_checked = set()  # удаление отмечает только пользователь
+        self.plan = plan
+        groups = plan.by_rule()
+        self.checked = {rule.key for rule in organizer.RULES
+                        if rule.preselect and rule.key in groups}
+        total = len(plan.moves)
+        self.summary.set_text(f"Можно разложить: {total} шт. Ничего не удаляется."
+                              if total else "Раскладывать нечего. Ничего не удаляется.")
+        for child in self.rows.get_children():
+            self.rows.remove(child)
+        for rule in organizer.RULES:
+            moves = groups.get(rule.key, [])
+            fresh = plan.fresh.get(rule.key, 0)
+            if moves or fresh:
+                self.rows.pack_start(self.row(rule, moves, fresh), False, False, 0)
+        self.show_trash()
+        self.show_only(plan)
+        info = self.last_info()
+        self.last.set_text(f"Последний перенос: {organizer.batch_time(info[0])}, {info[1]} шт."
+                           if info else "")
+        self.rows.show_all()
+        self.refresh_controls()
+
+    def row(self, rule, moves, fresh):
+        check = Gtk.CheckButton(active=rule.key in self.checked, sensitive=bool(moves))
+        check.connect("toggled", self.toggled, rule.key)
+        arrow = Gtk.Label(label="▸")
+        title = Gtk.Box(spacing=8)
+        title.pack_start(arrow, False, False, 0)
+        title.pack_start(label(rule.title, hexpand=True), True, True, 0)
+        if rule.synced:
+            title.pack_start(Gtk.Label(
+                label="⇄ телефон",
+                tooltip_text="Папка синхронизируется с телефоном: перенос повторится и там"),
+                False, False, 0)
+        if fresh:
+            title.pack_start(Gtk.Label(
+                label=f"⏳ {fresh}",
+                tooltip_text="Файлы моложе двух суток остаются на месте"), False, False, 0)
+        title.pack_start(Gtk.Label(label=f"{len(moves)} шт."), False, False, 0)
+        click = Gtk.EventBox()
+        click.add(title)
+        head = Gtk.Box(spacing=8)
+        head.pack_start(check, False, False, 0)
+        head.pack_start(click, True, True, 0)
+        revealer = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.NONE)
+
+        def toggle():
+            show = not revealer.get_reveal_child()
+            if show and revealer.get_child() is None:
+                home = self.win.app.paths.home.resolve()
+                text = label("\n".join(f"{printable(m.src.name)} → {short(m.dst.parent, home)}"
+                                       for m in moves) or "Пока нечего перемещать",
+                             selectable=True, margin_start=28)
+                text.set_line_wrap(False)
+                scroll = Gtk.ScrolledWindow(propagate_natural_height=True, max_content_height=180)
+                scroll.add(text)
+                revealer.add(scroll)
+                scroll.show_all()
+            revealer.set_reveal_child(show)
+            arrow.set_text("▾" if show else "▸")
+
+        click.connect("button-press-event", lambda *_: toggle())
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        box.pack_start(head, False, False, 0)
+        box.pack_start(revealer, False, False, 0)
+        box.toggle = toggle
+        return box
+
+    def show_trash(self):
+        kinds = [kind for kind in organizer.TRASH_KINDS
+                 if any(item.kind == kind for item in self.trash_items)]
+        if not kinds:
+            return
+        self.rows.pack_start(Gtk.Separator(), False, False, 6)
+        self.rows.pack_start(label("В корзину (не навсегда, можно вернуть):"), False, False, 0)
+        for kind in kinds:
+            chosen = [item for item in self.trash_items if item.kind == kind]
+            check = Gtk.CheckButton(active=False)
+            check.connect("toggled", self.trash_toggled, kind)
+            head = Gtk.Box(spacing=8, margin_start=4)
+            head.pack_start(check, False, False, 0)
+            head.pack_start(label(organizer.TRASH_KINDS[kind], hexpand=True), True, True, 0)
+            head.pack_start(Gtk.Label(label=f"{len(chosen)} шт., "
+                                            f"{human(sum(i.size for i in chosen))}"), False, False, 0)
+            names = label("\n".join(printable(i.path.name) for i in chosen[:SHOWN])
+                          + (f"\n… и ещё {len(chosen) - SHOWN}" if len(chosen) > SHOWN else ""),
+                          margin_start=32)
+            names.get_style_context().add_class("dim-label")
+            self.rows.pack_start(head, False, False, 0)
+            self.rows.pack_start(names, False, False, 0)
+
+    def trash_toggled(self, check, kind):
+        (self.trash_checked.add if check.get_active() else self.trash_checked.discard)(kind)
+        self.refresh_controls()
+
+    def show_only(self, plan):
+        lines = []
+        if plan.duplicates and not any(i.kind == "dups" for i in self.trash_items):
+            lines.append(f"Дубли: {len(plan.duplicates)} групп (только показ: они в папках "
+                         "синхронизации с телефоном)")
+        if plan.junk and not any(i.kind == "junk" for i in self.trash_items):
+            lines.append("Похоже на мусор, только показ: "
+                         + ", ".join(printable(p.name) for p in plan.junk))
+        lines += [f"{title}: {human(size)}, файлов: {count} (только показ)"
+                  for title, size, count in plan.notes]
+        if lines:
+            self.rows.pack_start(Gtk.Separator(), False, False, 6)
+            self.rows.pack_start(label("Только показ:"), False, False, 0)
+            for line in lines:
+                self.rows.pack_start(label(line, margin_start=28), False, False, 0)
+
+    def toggled(self, check, key):
+        (self.checked.add if check.get_active() else self.checked.discard)(key)
+        self.refresh_controls()
+
+    # --- перенос и откат ---------------------------------------------------
+
+    def ask_move(self):
+        keys = [rule.key for rule in organizer.RULES if rule.key in self.checked]
+        self.win.set_busy("Готовлю список…")
+        paths = self.win.app.paths
+        # Список строится заново: переносится ровно то, что покажет диалог.
+        work(lambda: organizer.build_plan(paths, keys), self.plan_ready)
+
+    def plan_ready(self, plan, error):
+        self.win.set_busy()
+        if error:
+            return self.win.message("Не удалось составить список", error, Gtk.MessageType.ERROR)
+        if not plan.moves:
+            return self.win.message("Перемещать нечего", "Список пуст.", Gtk.MessageType.INFO)
+        text = (f"Переместить {len(plan.moves)} шт.? Ничего не удаляется и не заменяется. "
+                "Вернуть можно кнопкой «Откатить последний».")
+        if self.confirm("Переместить файлы?", text, organizer.describe(plan, full=True), "Переместить"):
+            self.win.set_busy("Перемещаю…")
+            paths = self.win.app.paths
+            work(lambda: organizer.execute(plan.moves, paths), self.moved)
+
+    def ask_trash(self):
+        kinds = [kind for kind in organizer.TRASH_KINDS if kind in self.trash_checked]
+        self.win.set_busy("Готовлю список…")
+        paths = self.win.app.paths
+        # Список строится заново: в корзину идёт ровно то, что покажет диалог.
+        work(lambda: organizer.build_trash_plan(paths, kinds), self.trash_ready)
+
+    def trash_ready(self, items, error):
+        self.win.set_busy()
+        if error:
+            return self.win.message("Не удалось составить список", error, Gtk.MessageType.ERROR)
+        if not items:
+            return self.win.message("Класть в корзину нечего", "Список пуст.", Gtk.MessageType.INFO)
+        text = (f"В корзину: {len(items)} шт. Это не удаление навсегда: файлы лежат в корзине GNOME, "
+                "а кнопка «Откатить последний» вернёт их на место.")
+        if self.confirm("Положить в корзину?", text, organizer.trash_text(items), "В корзину"):
+            self.win.set_busy("Кладу в корзину…")
+            paths = self.win.app.paths
+            work(lambda: organizer.execute_trash(items, paths), self.trashed)
+
+    def trashed(self, result, error):
+        self.win.set_busy()
+        if error:
+            self.win.message("Остановлено", error, Gtk.MessageType.ERROR)
+        else:
+            _batch, done, failed = result
+            text = f"Положено в корзину: {len(done)}."
+            if failed:
+                text += f"\nНе положено: {len(failed)}"
+                text += "".join(f"\n{printable(i.path.name)}: {why}" for i, why in failed[:SHOWN])
+            self.win.message("Готово", text, Gtk.MessageType.INFO)
+        self.scan()
+
+    def confirm(self, title, text, details, button):
+        dialog = Gtk.Dialog(title=title, transient_for=self.win, modal=True)
+        dialog.add_button("Отмена", Gtk.ResponseType.CANCEL)
+        dialog.add_button(button, Gtk.ResponseType.ACCEPT)
+        dialog.set_default_response(Gtk.ResponseType.CANCEL)
+        box = dialog.get_content_area()
+        box.set_spacing(8)
+        box.set_border_width(12)
+        box.pack_start(label(text), False, False, 0)
+        if details:
+            view = Gtk.TextView(editable=False, monospace=True, cursor_visible=False)
+            view.get_buffer().set_text(details)
+            scroll = Gtk.ScrolledWindow(min_content_width=620, min_content_height=320)
+            scroll.add(view)
+            box.pack_start(scroll, True, True, 0)
+        dialog.show_all()
+        answer = dialog.run()
+        dialog.destroy()
+        return answer == Gtk.ResponseType.ACCEPT
+
+    def moved(self, result, error):
+        self.win.set_busy()
+        if error:
+            self.win.message("Перенос остановлен", error, Gtk.MessageType.ERROR)
+        else:
+            _batch, done, failed = result
+            text = f"Перемещено: {len(done)}."
+            if failed:
+                text += f"\nНе перемещено: {len(failed)}"
+                text += "".join(f"\n{printable(m.src.name)}: {why}" for m, why in failed[:SHOWN])
+            self.win.message("Готово", text, Gtk.MessageType.INFO)
+        self.scan()
+
+    def ask_undo(self):
+        info = self.last_info()
+        if not info:
+            return
+        batch, count = info
+        if self.confirm("Откатить перенос?",
+                        f"Вернуть {count} шт. из переноса {organizer.batch_time(batch)} "
+                        "на прежние места?", "", "Откатить"):
+            self.win.set_busy("Возвращаю…")
+            paths = self.win.app.paths
+            work(lambda: organizer.undo(paths, batch), self.undone)
+
+    def undone(self, result, error):
+        self.win.set_busy()
+        if error:
+            self.win.message("Откат остановлен", error, Gtk.MessageType.ERROR)
+        else:
+            back, skipped = result
+            text = f"Возвращено: {len(back)}."
+            if skipped:
+                text += f"\nОсталось на месте: {len(skipped)}"
+                text += "".join(f"\n{printable(p)}: {why}" for p, why in skipped[:SHOWN])
+            self.win.message("Готово", text, Gtk.MessageType.INFO)
+        self.scan()
+
+
 class Window(Gtk.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="system-sweep", icon_name=APP_ICON,
@@ -69,8 +379,14 @@ class Window(Gtk.ApplicationWindow):
         self.checked = set()
         self.busy = False
         self.connect("delete-event", lambda *_: self.hide_on_delete())
+        self.notebook = Gtk.Notebook()
+        self.add(self.notebook)
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
-        self.add(root)
+        self.notebook.append_page(root, Gtk.Label(label="Чистка"))
+        self.order = OrderPage(self)
+        self.notebook.append_page(self.order, Gtk.Label(label="Порядок в папках"))
+        self.notebook.connect("switch-page", lambda _nb, _page, number: number == 1
+                              and self.order.first_look())
 
         top = Gtk.Box(spacing=8)
         self.total = label("Проверяю…", hexpand=True)
@@ -117,10 +433,14 @@ class Window(Gtk.ApplicationWindow):
         bottom.pack_start(self.marked, True, True, 0)
         bottom.pack_start(self.clean, False, False, 0)
         root.pack_start(bottom, False, False, 0)
-        root.show_all()
+        self.notebook.show_all()
         self.refresh_controls()
 
     # --- состояние ---------------------------------------------------------
+
+    def show_order(self):
+        self.notebook.set_current_page(1)
+        self.present()
 
     def set_busy(self, text=""):
         self.busy = bool(text)
@@ -147,6 +467,7 @@ class Window(Gtk.ApplicationWindow):
         snapshot = self.app.snapshot
         self.recheck.set_sensitive(not self.busy)
         self.folders.set_sensitive(not self.busy)
+        self.order.refresh_controls()
         self.clean.set_sensitive(not self.busy and bool(self.checked))
         size = snapshot.selected_size(self.checked) if snapshot else 0
         self.marked.set_text(f"Отмечено: {human(size)}")
@@ -360,6 +681,7 @@ class App(Gtk.Application):
         self.health_busy = False
         self.window = None
         self.notification = None
+        self.order_notification = None
 
     def do_startup(self):
         Gtk.Application.do_startup(self)
@@ -452,6 +774,12 @@ class App(Gtk.Application):
         row.pack_start(spin, False, False, 0)
         note = label("Уведомление приходит не чаще раза в день.")
         note.get_style_context().add_class("dim-label")
+        order_spin = Gtk.SpinButton.new_with_range(schedule.ORDER_MIN, schedule.ORDER_MAX, 5)
+        order_spin.set_value(schedule.order_limit(self.paths))
+        order_row = Gtk.Box(spacing=8)
+        order_row.pack_start(label("Напоминать о порядке в папках, если набралось файлов:"),
+                             False, False, 0)
+        order_row.pack_start(order_spin, False, False, 0)
         quiet = Gtk.CheckButton(label="Чистить тихо раз в сутки, без списка и вопросов")
         quiet.set_active(schedule.quiet_enabled(self.paths))
         quiet_spin = Gtk.SpinButton.new_with_range(schedule.LIMIT_MIN_GB, schedule.LIMIT_MAX_GB, 0.5)
@@ -476,8 +804,8 @@ class App(Gtk.Application):
         flatpak_note.set_margin_start(24)
         box = dialog.get_content_area()
         box.set_spacing(8)
-        for child in (row, note, Gtk.Separator(), quiet, quiet_row, quiet_note,
-                      Gtk.Separator(), flatpak, flatpak_note):
+        for child in (row, note, Gtk.Separator(), order_row, Gtk.Separator(),
+                      quiet, quiet_row, quiet_note, Gtk.Separator(), flatpak, flatpak_note):
             child.set_margin_start(12)
             child.set_margin_end(12)
             box.pack_start(child, False, False, 0)
@@ -486,6 +814,7 @@ class App(Gtk.Application):
         answer = dialog.run()
         if answer == Gtk.ResponseType.OK:
             schedule.set_limit_gb(self.paths, spin.get_value())
+            schedule.set_order_limit(self.paths, order_spin.get_value())
             schedule.set_quiet(self.paths, quiet.get_active(), quiet_spin.get_value())
             schedule.set_flatpak_auto(self.paths, flatpak.get_active())
         dialog.destroy()
@@ -529,6 +858,8 @@ class App(Gtk.Application):
         self.window.show_snapshot(snapshot, history.trend_text(self.paths),
                                   history.fast_growth_text(self.paths))
         self.show_total(snapshot)
+        if notify and schedule.order_due(self.paths):
+            self.check_order()
         if notify and schedule.quiet_enabled(self.paths) \
                 and quiet_steps(snapshot.steps.values(), schedule.quiet_bytes(self.paths)):
             self.clean_quietly(snapshot)
@@ -605,6 +936,36 @@ class App(Gtk.Application):
         except GLib.Error as exc:
             print(f"уведомление не показано: {exc.message}", file=sys.stderr)
         self.health_note = note  # иначе кнопки в уведомлении перестанут работать
+
+    def check_order(self):
+        """Тихо считает, сколько файлов можно разложить; ничего не двигает."""
+        paths = self.paths
+        keys = [rule.key for rule in organizer.RULES if rule.preselect]
+        work(lambda: organizer.pending_count(organizer.build_plan(paths, keys)),
+             self.order_checked)
+
+    def order_checked(self, count, error):
+        schedule.save(self.paths, order_checked=time.time())
+        if error:
+            print(f"порядок в папках не проверен: {printable(error)}", file=sys.stderr)
+            return
+        if count >= schedule.order_limit(self.paths) and schedule.order_remind_due(self.paths):
+            schedule.save(self.paths, order_reminded=time.time())
+            self.notify_order(count)
+
+    def notify_order(self, count):
+        text = (f"В папках набралось {count} {plural(count, 'файл', 'файла', 'файлов')}, "
+                "которые можно разложить. Ничего не двигается без вашего «да».")
+        note = Notify.Notification.new("Порядок в папках", text, APP_ICON)
+        note.add_action("open", "Открыть", lambda *_: self.window.show_order())
+        if "actions" in (Notify.get_server_caps() or []):
+            note.add_action("snooze", "Напомнить через неделю",
+                            lambda *_: schedule.order_snooze(self.paths))
+        try:
+            note.show()
+        except GLib.Error as exc:
+            print(f"уведомление не показано: {exc.message}", file=sys.stderr)
+        self.order_notification = note  # иначе кнопки в уведомлении перестанут работать
 
     def clean_quietly(self, snapshot):
         """Единственное удаление без показа списка: включено галочкой, пишет журнал, сообщает итог."""
