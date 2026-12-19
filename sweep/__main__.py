@@ -7,7 +7,7 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
-from . import __version__, organizer
+from . import __version__, appfolders, organizer, schedule
 from .cleaner import CLEANABLE, LogError, build_plan, elevate, execute
 from .scanner import SAFE, VIEW, Paths, reclaimable, run, scan
 from .text import SHOWN, describe, human, printable
@@ -265,6 +265,24 @@ def tune_cmd(args):
     return tune.apply()
 
 
+def apps(args, paths, items=None):
+    """Значки приложений вне папок GNOME; --seen запоминает их, и трей о них больше не напоминает."""
+    items = appfolders.unfiled(paths.home) if items is None else items
+    seen = schedule.apps_seen(paths)
+    fresh = {item[0] for item in appfolders.new_ones(items, seen if seen is not None else set())}
+    if args.as_json:
+        print(json.dumps([{"id": i, "name": n, "new": i in fresh} for i, n in items], ensure_ascii=False, indent=2))
+    elif not items:
+        print("Все значки лежат в папках.")
+    else:
+        print(f"Вне папок: {len(items)} (новых: {len(fresh)})")
+        for app_id, name in items:
+            print(f"  {name}  [{app_id}]{'  — новое' if app_id in fresh else ''}")
+    if args.seen:
+        schedule.set_apps_seen(paths, [i for i, _ in items])
+    return 0
+
+
 def parser():
     top = argparse.ArgumentParser(prog="system-sweep", description=__doc__)
     top.add_argument("--version", action="version", version=f"system-sweep {__version__}")
@@ -290,6 +308,9 @@ def parser():
     org.add_argument("--json", dest="as_json", action="store_true", help="план в JSON")
     org.add_argument("--undo", nargs="?", const="", metavar="ПАРТИЯ",
                      help="вернуть файлы партии на место (без номера: последняя)")
+    ap = commands.add_parser("apps", help="значки приложений вне папок GNOME; только показ")
+    ap.add_argument("--seen", action="store_true", help="запомнить текущие значки как просмотренные")
+    ap.add_argument("--json", dest="as_json", action="store_true", help="список в JSON")
     tray = commands.add_parser("tray", help="значок в трее и окно со списком")
     tray.add_argument("--hidden", action="store_true", help="не показывать окно при запуске")
     upd = commands.add_parser("health", help="обновления, нужна ли перезагрузка, упавшие службы")
@@ -322,6 +343,8 @@ def main():
         return clean(args, Paths(home=Path.home()))
     if args.command == "organize":
         return organize(args, Paths(home=Path.home()))
+    if args.command == "apps":
+        return apps(args, Paths(home=Path.home()))
     items = scan()
     if args.json:
         print(json.dumps([asdict(item) for item in items], ensure_ascii=False, indent=2))

@@ -117,6 +117,24 @@ def set_order_limit(paths, count):
     save(paths, order_limit=int(min(max(count, ORDER_MIN), ORDER_MAX)))
 
 
+def apps_due(paths, clock=None):
+    """Значки вне папок смотрим раз в сутки."""
+    age = _age(paths, "apps_checked", clock if clock is not None else time.time())
+    return age is None or age >= CHECK_EVERY
+
+
+def apps_seen(paths):
+    """Уже показанные значки; None, если проверки ещё не было (первый запуск не шумит)."""
+    value = load(paths).get("apps_seen")
+    if not isinstance(value, list):
+        return None
+    return {item for item in value if isinstance(item, str)}
+
+
+def set_apps_seen(paths, ids):
+    save(paths, apps_seen=sorted(set(ids)), apps_checked=time.time())
+
+
 def limit_gb(paths):
     """Порог уведомления в ГБ из state.json; испорченное значение заменяется обычным."""
     value = load(paths).get("notify_gb")

@@ -16,7 +16,7 @@ gi.require_version("AppIndicator3", "0.1")
 gi.require_version("Notify", "0.7")
 from gi.repository import AppIndicator3, Gio, GLib, GObject, Gtk, Notify
 
-from . import health, history, nightly, organizer, schedule
+from . import appfolders, health, history, nightly, organizer, schedule
 from .cleaner import (
     ROOT_ACTIONS,
     Busy,
@@ -889,6 +889,8 @@ class App(Gtk.Application):
             self.nightly_news()
         if notify and schedule.order_due(self.paths):
             self.check_order()
+        if notify and schedule.apps_due(self.paths):
+            self.check_apps()
         if notify and schedule.quiet_enabled(self.paths) \
                 and quiet_steps(snapshot.steps.values(), schedule.quiet_bytes(self.paths)):
             self.clean_quietly(snapshot)
@@ -1002,6 +1004,23 @@ class App(Gtk.Application):
         if count >= schedule.order_limit(self.paths) and schedule.order_remind_due(self.paths):
             schedule.save(self.paths, order_reminded=time.time())
             self.notify_order(count)
+
+    def check_apps(self):
+        """Тихо ищет значки вне папок; о каждом новом сообщает один раз."""
+        home = self.paths.home
+        work(lambda: appfolders.unfiled(home), self.apps_checked)
+
+    def apps_checked(self, items, error):
+        if error:
+            print(f"значки вне папок не проверены: {printable(error)}", file=sys.stderr)
+            return
+        seen = schedule.apps_seen(self.paths)
+        fresh = appfolders.new_ones(items, seen) if seen is not None else []  # первый запуск не шумит
+        schedule.set_apps_seen(self.paths, [i for i, _ in items])
+        if fresh:
+            names = ", ".join(name for _, name in fresh[:5]) + (" и др." if len(fresh) > 5 else "")
+            self.send_note(f"Новых значков вне папок: {len(fresh)} ({names}). "
+                           "Разложите их в обзоре приложений.")
 
     def notify_order(self, count):
         text = (f"В папках набралось {count} {plural(count, 'файл', 'файла', 'файлов')}, "

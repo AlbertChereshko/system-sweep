@@ -1,5 +1,8 @@
 # CHANGELOG
 
+## 2026-12-19
+- 0.5.1: значки приложений вне папок GNOME. Команда `apps` (`--json`, `--seen`), суточная проверка в трее и уведомление о каждом новом значке один раз (первый запуск только запоминает текущие); модуль `sweep/appfolders.py` только читает, ничего не двигает.
+
 ## 2026-12-18
 - 0.5.0: ночное обслуживание от root (`sweep/nightly.py`, команда `nightly`, `system-sweep-nightly.service` и `.timer` в пакете, таймер выключен до `systemctl enable --now`): раз в неделю зеркала рядом через reflector (только хороший список заменяет старый, копия `mirrorlist.system-sweep.bak`), `checkupdates -d` скачивает обновления без обновления системы, `paccache -rk2` и `-ruk0`, журнал до 200 МБ; пропуск на лимитном трафике и при идущей установке; повтор через 15 минут, если не скачалось; итог в `/var/lib/system-sweep/nightly.json`, трей показывает его уведомлением с кнопкой «Обновить…» (`nightly_seen` в state.json), `nightly --status`.
 - «Обновить…»: yay с `--sudoloop --answerclean None --answerdiff None --removemake`, в конце удаление сирот с вопросом pacman.
