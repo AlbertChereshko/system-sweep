@@ -17,7 +17,7 @@ gi.require_version("Notify", "0.7")
 gi.require_version("Pango", "1.0")
 from gi.repository import AppIndicator3, Gio, GLib, GObject, Gtk, Notify, Pango
 
-from . import health, history, nightly, organizer, review, schedule
+from . import health, history, nightly, organizer, review, schedule, todo
 from .cleaner import (
     ROOT_ACTIONS,
     Busy,
@@ -407,6 +407,18 @@ def show_in_files(path):
             pass
 
 
+SHOT_STATUS = {"done": "✓ готово", "doing": "в работе", "todo": "ждёт", "skip": "не задача",
+               "none": "—"}
+
+
+def open_file(path):
+    """Открыть файл в программе по умолчанию (журнал: в текстовом редакторе или Obsidian)."""
+    try:
+        Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(str(path)).get_uri(), None)
+    except GLib.Error:
+        show_in_files(path)
+
+
 class ReviewPage(Gtk.Box):
     """Вкладка «Разбор файлов»: советы по Загрузкам, Видео и Изображениям и общий список
     скриншотов с телефона и ноутбука. Только показ."""
@@ -508,12 +520,13 @@ class ReviewPage(Gtk.Box):
                 "советы по ним в «Дублях» выше." if copies
                 else "Одинаковых по содержимому скриншотов нет.")
         self.rows.pack_start(label(text, margin_start=4), False, False, 0)
+        self.rows.pack_start(self.journal_row(found, home), False, False, 0)
         if not found.shots:
             return
         listing = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         # Колонки общего списка: одна ширина во всех строках.
-        self.date_column, self.source_column, self.copy_column, self.size_column = (
-            Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL) for _ in range(4))
+        (self.date_column, self.source_column, self.status_column, self.copy_column,
+         self.size_column) = (Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL) for _ in range(5))
         for shot in found.shots[:REVIEW_SHOWN]:
             listing.pack_start(self.shot_row(shot, home), False, False, 0)
         if len(found.shots) > REVIEW_SHOWN:
@@ -523,11 +536,58 @@ class ReviewPage(Gtk.Box):
         self.shots.add(listing)
         self.rows.pack_start(self.shots, False, False, 0)
 
+    def journal_row(self, found, home):
+        """Строка журнала задач: где он, сколько готово и ждёт, кнопки «Открыть» и «Дописать»."""
+        journal = found.journal
+        # В окне путь только в подсказке, чтобы строка помещалась целиком.
+        text = review.journal_line(found, home)
+        short_text = text
+        if journal.exists and not journal.error:
+            short_text = "Журнал задач: " + todo.counts_text(found.shots)
+            gone = journal.orphans(found.shots)
+            if gone:
+                short_text += f"; строк без файла: {len(gone)}"
+        line = Gtk.Label(label=short_text, xalign=0, hexpand=True,
+                         ellipsize=Pango.EllipsizeMode.END, tooltip_text=text)
+        self.journal_open = Gtk.Button(label="Открыть журнал", relief=Gtk.ReliefStyle.NONE,
+                                       tooltip_text=printable(journal.path))
+        self.journal_open.set_sensitive(journal.exists and not journal.error)
+        self.journal_open.connect("clicked", lambda *_: open_file(journal.path))
+        new = len(todo.new_shots(found.shots))
+        self.journal_add = Gtk.Button(label=f"Дописать новые ({new})" if new else "Дописать новые",
+                                      relief=Gtk.ReliefStyle.NONE,
+                                      tooltip_text="Добавить в конец журнала строки «ждёт» для "
+                                      "скриншотов, которых в нём нет. Старые строки и сами "
+                                      "скриншоты не меняются.")
+        self.journal_add.set_sensitive(bool(new) and not journal.error)
+        self.journal_add.connect("clicked", lambda *_: self.add_to_journal(journal.path,
+                                                                           found.shots))
+        box = Gtk.Box(spacing=8, margin_start=4)
+        box.pack_start(line, True, True, 0)
+        box.pack_start(self.journal_add, False, False, 0)
+        box.pack_start(self.journal_open, False, False, 0)
+        return box
+
+    def add_to_journal(self, path, shots):
+        self.journal_add.set_sensitive(False)
+        work(lambda: todo.add_new(path, shots), self.journal_added)
+
+    def journal_added(self, added, error):
+        if error:
+            self.summary.set_text(f"Не удалось дописать журнал: {printable(error)}")
+            self.journal_add.set_sensitive(True)
+            return
+        self.scan()
+
     def shot_row(self, shot, home):
         when = Gtk.Label(label=time.strftime("%d.%m.%Y", time.localtime(shot.when)), xalign=0)
         where = Gtk.Label(label="⇄ телефон" if shot.phone else "ноутбук", xalign=0)
+        status = Gtk.Label(label=SHOT_STATUS[shot.status], xalign=0,
+                           tooltip_text=(f"{todo.STATUSES[shot.status].capitalize()}"
+                                         + (f": {printable(shot.task)}" if shot.task else "")))
         self.date_column.add_widget(when)
         self.source_column.add_widget(where)
+        self.status_column.add_widget(status)
         name = Gtk.Label(label=printable(shot.path.name), xalign=0, hexpand=True,
                          ellipsize=Pango.EllipsizeMode.MIDDLE,
                          tooltip_text=printable(review.short(shot.path, home)))
@@ -535,7 +595,7 @@ class ReviewPage(Gtk.Box):
                           tooltip_text="Открыть папку с этим файлом")
         show.connect("clicked", lambda *_: show_in_files(shot.path))
         box = Gtk.Box(spacing=8)
-        for widget in (when, where, name):
+        for widget in (when, where, status, name):
             box.pack_start(widget, widget is name, True, 0)
         copy = Gtk.Label(label="")  # пустая у оригинала, чтобы размеры шли ровно
         self.copy_column.add_widget(copy)

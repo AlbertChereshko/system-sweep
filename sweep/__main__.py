@@ -7,7 +7,7 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
-from . import __version__, organizer, review
+from . import __version__, organizer, review, todo
 from .cleaner import CLEANABLE, LogError, build_plan, elevate, execute
 from .scanner import SAFE, VIEW, Paths, reclaimable, run, scan
 from .text import SHOWN, describe, human, printable
@@ -222,6 +222,95 @@ def review_cmd(args, home):
     return 0
 
 
+def ask_rule(targets):
+    try:
+        return input(f"Добавить правило в {len(targets)} файл(а)? Старые файлы сохранятся "
+                     "рядом (.system-sweep.bak). Напишите «да»: ") == "да"
+    except (EOFError, KeyboardInterrupt):
+        return False
+
+
+def rule_targets(args, home):
+    """Куда писать правило: названные файлы или CLAUDE.md и AGENTS.md агентов, которые есть."""
+    if args.add_rule:
+        return [(printable(path), Path(path).expanduser()) for path in args.add_rule]
+    found = []
+    for agent, rel in todo.AGENT_FILES:
+        path = Path(home) / rel
+        if path.parent.is_dir():
+            found.append((agent, path))
+        else:
+            print(f"{agent}: папки {review.short(path.parent, home)} нет, пропускаю.")
+    return found
+
+
+def todo_cmd(args, home, confirm=ask_rule):
+    """Журнал задач по скриншотам: показ, дописать новые, правило для агентов."""
+    home = Path(home)
+    path = review.journal_path(home)
+    rule = todo.rule_text(path, home)
+    if args.rule:
+        print(f"{todo.BEGIN}\n{rule}\n{todo.END}")
+        return 0
+    if args.add_rule is not None:
+        targets = rule_targets(args, home)
+        if not targets:
+            print("Некуда добавить правило: ни ~/.claude, ни ~/.codex не нашлось.")
+            return 1
+        print("Правило для агентов:\n")
+        print(rule)
+        print("\nКуда:")
+        for agent, target in targets:
+            print(f"  {agent}: {printable(review.short(target, home))}")
+        if not confirm(targets):
+            print("Ничего не изменено.")
+            return 0
+        for agent, target in targets:
+            try:
+                result = todo.add_rule(target, rule)
+            except OSError as exc:
+                print(f"  {agent}: ошибка: {printable(exc.strerror or exc)}")
+                return 1
+            print(f"  {agent}: " + {"added": "правило добавлено", "updated": "правило обновлено",
+                                     "same": "правило уже есть"}[result])
+        return 0
+    found = review.screens(home)
+    if args.add_new:
+        try:
+            added = todo.add_new(path, found.shots)
+        except OSError as exc:
+            print(f"Не удалось дописать журнал {printable(path)}: {printable(exc.strerror or exc)}")
+            return 1
+        print(f"Дописано в {printable(review.short(path, home))}: {len(added)} шт."
+              if added else "Новых скриншотов нет: всё уже в журнале.")
+        for shot in added:
+            print(f"  {printable(shot.path.name)}")
+        return 0
+    if args.as_json:
+        print(json.dumps(review._journal_json(found), ensure_ascii=False, indent=2))
+        return 0
+    print(review.journal_line(found, home) if found.folders or found.journal.exists
+          else "Папок скриншотов не нашлось.")
+    for key in todo.STATUSES:
+        shots = [s for s in found.shots if s.status == key and s.same_as is None]
+        if not shots or key == "none":
+            continue
+        print(f"\n{todo.STATUSES[key].capitalize()}: {len(shots)}")
+        for shot in shots:
+            print(f"  {printable(review.short(shot.path, home))}"
+                  + (f"  · {printable(shot.task)}" if shot.task else ""))
+    gone = found.journal.orphans(found.shots)
+    if gone:
+        print(f"\nВ журнале, но файла нет: {len(gone)}")
+        for entry in gone:
+            print(f"  строка {entry.line}: {printable(entry.name)}")
+    missing = len(todo.new_shots(found.shots))
+    if missing:
+        print(f"\nНет в журнале: {missing}. Дописать их: system-sweep todo --add-new")
+    print("\nСкриншоты не перемещаются и не удаляются.")
+    return 0
+
+
 def autostart(args, home):
     from . import schedule
 
@@ -308,6 +397,16 @@ def parser():
     rev.add_argument("--json", dest="as_json", action="store_true", help="вывод в JSON")
     rev.add_argument("--screens", action="store_true",
                      help="общий список скриншотов с телефона и ноутбука, новые сверху")
+    jot = commands.add_parser("todo", help="журнал задач по скриншотам "
+                              f"({todo.FILE_NAME}): статусы, новые строки, правило для агентов")
+    jot.add_argument("--add-new", action="store_true",
+                     help="дописать в конец журнала скриншоты, которых в нём нет (статус «ждёт»)")
+    jot.add_argument("--rule", action="store_true",
+                     help="показать правило для CLAUDE.md и AGENTS.md")
+    jot.add_argument("--add-rule", nargs="*", metavar="ФАЙЛ",
+                     help="добавить правило в файлы (без них: ~/.claude/CLAUDE.md и "
+                     "~/.codex/AGENTS.md), спросит «да»")
+    jot.add_argument("--json", dest="as_json", action="store_true", help="вывод в JSON")
     tray = commands.add_parser("tray", help="значок в трее и окно со списком")
     tray.add_argument("--hidden", action="store_true", help="не показывать окно при запуске")
     upd = commands.add_parser("health", help="обновления, нужна ли перезагрузка, упавшие службы")
@@ -342,6 +441,8 @@ def main():
         return organize(args, Paths(home=Path.home()))
     if args.command == "review":
         return review_cmd(args, Path.home())
+    if args.command == "todo":
+        return todo_cmd(args, Path.home())
     items = scan()
     if args.json:
         print(json.dumps([asdict(item) for item in items], ensure_ascii=False, indent=2))
