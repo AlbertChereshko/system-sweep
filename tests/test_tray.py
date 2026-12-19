@@ -516,6 +516,60 @@ class Window(FakeSystem):
             self.page.first_look()
         scan.assert_called_once()
 
+    # --- разбор файлов --------------------------------------------------------
+
+    def review_fixture(self):
+        self.rpage = self.window.review
+        home = self.paths.home
+        self.installer = home / "Загрузки/setup.AppImage"
+        self.clip = home / "Загрузки/clip.mp4"
+        for path in (self.installer, self.clip):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"x" * 10)
+        (home / "Видео").mkdir()
+        old = 0  # 1970 год: установщик «старый», ctime тоже не мешает
+        for path in (self.installer, self.clip):
+            os.utime(path, (old, old))
+        patch = mock.patch.object(tray.review, "FRESH", -10**12)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_review_lists_tips_by_group_and_moves_nothing(self):
+        self.review_fixture()
+        self.rpage.scan()
+        rows = [child.tip for child in self.rpage.rows.get_children() if hasattr(child, "tip")]
+        self.assertEqual({(t.path.name, t.action) for t in rows},
+                         {("setup.AppImage", "delete"), ("clip.mp4", "move")})
+        self.assertIn("Можно освободить", self.rpage.summary.get_text())
+        self.assertIn("Загрузки", self.rpage.folders.get_text())
+        self.assertTrue(self.installer.exists() and self.clip.exists())
+
+    def test_review_show_button_only_opens_files(self):
+        self.review_fixture()
+        self.rpage.scan()
+        row = next(c for c in self.rpage.rows.get_children() if hasattr(c, "tip"))
+        button = next(w for w in row.get_children()[0].get_children()
+                      if isinstance(w, Gtk.Button))
+        with mock.patch.object(tray, "show_in_files") as show:
+            button.clicked()
+        show.assert_called_once_with(row.tip.path)
+        self.assertTrue(row.tip.path.exists())
+
+    def test_review_tab_and_menu_item(self):
+        self.window.notebook.set_current_page(0)
+        with mock.patch.object(self.window, "present"), \
+                mock.patch.object(self.window.review, "scan") as scan:
+            self.window.review.looked = False
+            self.app.review_item.activate()
+            self.assertEqual(self.window.notebook.get_current_page(), 2)
+        scan.assert_called_once()
+
+    def test_review_error_is_shown(self):
+        with mock.patch.object(tray.review, "build", side_effect=OSError("нет доступа")):
+            self.window.review.scan()
+        self.assertIn("нет доступа", self.window.review.summary.get_text())
+        self.assertTrue(self.window.review.recheck.get_sensitive())
+
 
 if __name__ == "__main__":
     unittest.main()

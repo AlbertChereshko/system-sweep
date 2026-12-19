@@ -7,7 +7,7 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
-from . import __version__, organizer
+from . import __version__, organizer, review
 from .cleaner import CLEANABLE, LogError, build_plan, elevate, execute
 from .scanner import SAFE, VIEW, Paths, reclaimable, run, scan
 from .text import SHOWN, describe, human, printable
@@ -210,6 +210,16 @@ def trash(args, paths, confirm):
     return 1 if failed else 0
 
 
+def review_cmd(args, home):
+    """Разбор файлов: только советы, ничего не перемещается и не удаляется."""
+    found = review.build(home)
+    if args.as_json:
+        print(json.dumps(review.as_json(found), ensure_ascii=False, indent=2))
+    else:
+        print(review.describe(found, home, args.full))
+    return 0
+
+
 def autostart(args, home):
     from . import schedule
 
@@ -290,6 +300,10 @@ def parser():
     org.add_argument("--json", dest="as_json", action="store_true", help="план в JSON")
     org.add_argument("--undo", nargs="?", const="", metavar="ПАРТИЯ",
                      help="вернуть файлы партии на место (без номера: последняя)")
+    rev = commands.add_parser("review", help="разбор файлов: что в Загрузках, Видео и "
+                              "Изображениях перенести или удалить (только совет)")
+    rev.add_argument("--full", action="store_true", help="показать все советы")
+    rev.add_argument("--json", dest="as_json", action="store_true", help="вывод в JSON")
     tray = commands.add_parser("tray", help="значок в трее и окно со списком")
     tray.add_argument("--hidden", action="store_true", help="не показывать окно при запуске")
     upd = commands.add_parser("health", help="обновления, нужна ли перезагрузка, упавшие службы")
@@ -322,6 +336,8 @@ def main():
         return clean(args, Paths(home=Path.home()))
     if args.command == "organize":
         return organize(args, Paths(home=Path.home()))
+    if args.command == "review":
+        return review_cmd(args, Path.home())
     items = scan()
     if args.json:
         print(json.dumps([asdict(item) for item in items], ensure_ascii=False, indent=2))

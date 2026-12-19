@@ -14,9 +14,10 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("AppIndicator3", "0.1")
 gi.require_version("Notify", "0.7")
-from gi.repository import AppIndicator3, Gio, GLib, GObject, Gtk, Notify
+gi.require_version("Pango", "1.0")
+from gi.repository import AppIndicator3, Gio, GLib, GObject, Gtk, Notify, Pango
 
-from . import health, history, nightly, organizer, schedule
+from . import health, history, nightly, organizer, review, schedule
 from .cleaner import (
     ROOT_ACTIONS,
     Busy,
@@ -386,6 +387,121 @@ class OrderPage(Gtk.Box):
         self.scan()
 
 
+REVIEW_SHOWN = 100  # строк на группу в окне; остальное в консоли: system-sweep review --full
+
+
+def show_in_files(path):
+    """Открывает файловый менеджер с выделенным файлом; иначе просто его папку. Только показ."""
+    uri = Gio.File.new_for_path(str(path)).get_uri()
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        bus.call_sync("org.freedesktop.FileManager1", "/org/freedesktop/FileManager1",
+                      "org.freedesktop.FileManager1", "ShowItems",
+                      GLib.Variant("(ass)", ([uri], "")), None, Gio.DBusCallFlags.NONE,
+                      3000, None)
+    except GLib.Error:
+        folder = Gio.File.new_for_path(str(Path(path).parent)).get_uri()
+        try:
+            Gio.AppInfo.launch_default_for_uri(folder, None)
+        except GLib.Error:
+            pass
+
+
+class ReviewPage(Gtk.Box):
+    """Вкладка «Разбор файлов»: советы по Загрузкам, Видео и Изображениям. Только показ."""
+
+    def __init__(self, window):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
+        self.win = window
+        self.review = None
+        self.looked = False
+        self.scanning = False
+        self.summary = label("Откройте вкладку, чтобы посмотреть папки.", hexpand=True)
+        self.pack_start(self.summary, False, False, 0)
+        self.folders = label()
+        self.folders.get_style_context().add_class("dim-label")
+        self.pack_start(self.folders, False, False, 0)
+        self.rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroll.add(self.rows)
+        self.pack_start(scroll, True, True, 0)
+        bottom = Gtk.Box(spacing=8)
+        note = label("Только советы: здесь ничего не перемещается и не удаляется.",
+                     hexpand=True)
+        note.get_style_context().add_class("dim-label")
+        self.recheck = Gtk.Button(label="Проверить")
+        self.recheck.connect("clicked", lambda *_: self.scan())
+        bottom.pack_start(note, True, True, 0)
+        bottom.pack_end(self.recheck, False, False, 0)
+        self.pack_start(bottom, False, False, 0)
+
+    def first_look(self):
+        if not self.looked:
+            self.scan()
+
+    def scan(self):
+        if self.scanning:
+            return
+        self.looked = self.scanning = True
+        self.recheck.set_sensitive(False)
+        self.summary.set_text("Смотрю Загрузки, Видео и Изображения…")
+        home = self.win.app.paths.home
+        work(lambda: review.build(home), self.scanned)
+
+    def scanned(self, found, error):
+        self.scanning = False
+        self.recheck.set_sensitive(True)
+        for child in self.rows.get_children():
+            self.rows.remove(child)
+        if error:
+            self.summary.set_text(f"Не удалось посмотреть папки: {printable(error)}")
+            return
+        self.review = found
+        home = self.win.app.paths.home
+        self.summary.set_text(review.summary(found))
+        self.folders.set_text("  ·  ".join(
+            f"{f.title}: {'≥ ' if f.partial else ''}{human(f.size)}" for f in found.folders))
+        for action, tips in found.by_action().items():
+            head = Gtk.Box(spacing=8, margin_top=6)
+            title = Gtk.Label(xalign=0, hexpand=True)
+            title.set_markup(f"<b>{GLib.markup_escape_text(review.ACTIONS[action])}</b>")
+            head.pack_start(title, True, True, 0)
+            head.pack_start(Gtk.Label(label=f"{len(tips)} шт., "
+                                            f"{human(sum(t.size for t in tips))}"), False, False, 0)
+            self.rows.pack_start(head, False, False, 0)
+            for tip in tips[:REVIEW_SHOWN]:
+                self.rows.pack_start(self.row(tip, home), False, False, 0)
+            if len(tips) > REVIEW_SHOWN:
+                self.rows.pack_start(label(f"… и ещё {len(tips) - REVIEW_SHOWN}: все в консоли "
+                                           "system-sweep review --full"), False, False, 0)
+        if found.errors:
+            self.rows.pack_start(label(f"Не прочитано: {len(found.errors)} шт."), False, False, 0)
+        self.rows.show_all()
+
+    def row(self, tip, home):
+        name = Gtk.Label(label=printable(tip.path.name), xalign=0, hexpand=True,
+                         ellipsize=Pango.EllipsizeMode.MIDDLE,
+                         tooltip_text=printable(review.short(tip.path, home)))
+        size = Gtk.Label(label=human(tip.size), xalign=1)
+        show = Gtk.Button(label="Показать", relief=Gtk.ReliefStyle.NONE,
+                          tooltip_text="Открыть папку с этим файлом")
+        show.connect("clicked", lambda *_: show_in_files(tip.path))
+        top = Gtk.Box(spacing=8)
+        top.pack_start(name, True, True, 0)
+        if tip.synced:
+            top.pack_start(Gtk.Label(label="⇄ телефон", tooltip_text=review.SYNC_NOTE[:1].upper()
+                                     + review.SYNC_NOTE[1:]), False, False, 0)
+        top.pack_start(size, False, False, 0)
+        top.pack_start(show, False, False, 0)
+        why = label(review.tip_line(tip, home, sync=False), margin_start=12)
+        why.get_style_context().add_class("dim-label")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin_start=4)
+        box.pack_start(top, False, False, 0)
+        box.pack_start(why, False, False, 0)
+        box.tip = tip
+        return box
+
+
 class Window(Gtk.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="system-sweep", icon_name=APP_ICON,
@@ -400,8 +516,9 @@ class Window(Gtk.ApplicationWindow):
         self.notebook.append_page(root, Gtk.Label(label="Чистка"))
         self.order = OrderPage(self)
         self.notebook.append_page(self.order, Gtk.Label(label="Порядок в папках"))
-        self.notebook.connect("switch-page", lambda _nb, _page, number: number == 1
-                              and self.order.first_look())
+        self.review = ReviewPage(self)
+        self.notebook.append_page(self.review, Gtk.Label(label="Разбор файлов"))
+        self.notebook.connect("switch-page", self.page_switched)
 
         top = Gtk.Box(spacing=8)
         self.total = label("Проверяю…", hexpand=True)
@@ -453,8 +570,18 @@ class Window(Gtk.ApplicationWindow):
 
     # --- состояние ---------------------------------------------------------
 
+    def page_switched(self, _notebook, _page, number):
+        if number == 1:
+            self.order.first_look()
+        elif number == 2:
+            self.review.first_look()
+
     def show_order(self):
         self.notebook.set_current_page(1)
+        self.present()
+
+    def show_review(self):
+        self.notebook.set_current_page(2)
         self.present()
 
     def set_busy(self, text=""):
@@ -754,6 +881,8 @@ class App(Gtk.Application):
         open_item.connect("activate", lambda *_: self.activate())
         self.clean_item = Gtk.MenuItem(label="Очистить отмеченное…", sensitive=False)
         self.clean_item.connect("activate", lambda *_: self.clean_marked())
+        self.review_item = Gtk.MenuItem(label="Разбор файлов…")
+        self.review_item.connect("activate", lambda *_: self.window.show_review())
         self.settings_item = Gtk.MenuItem(label="Настройки…")
         self.settings_item.connect("activate", lambda *_: self.show_settings())
         self.check_item = Gtk.MenuItem(label="Проверить сейчас")
@@ -761,7 +890,7 @@ class App(Gtk.Application):
         self.quit_item = Gtk.MenuItem(label="Выход")
         self.quit_item.connect("activate", lambda *_: self.quit())
         for item in (self.total_item, self.health_item, open_item, self.clean_item,
-                     self.update_item, self.check_item, self.settings_item,
+                     self.update_item, self.review_item, self.check_item, self.settings_item,
                      Gtk.SeparatorMenuItem(), self.quit_item):
             self.menu.append(item)
         self.menu.show_all()
