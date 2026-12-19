@@ -215,6 +215,8 @@ def review_cmd(args, home):
     found = review.build(home)
     if args.as_json:
         print(json.dumps(review.as_json(found), ensure_ascii=False, indent=2))
+    elif args.screens:
+        print(review.describe_screens(found, home))
     else:
         print(review.describe(found, home, args.full))
     return 0
@@ -300,10 +302,12 @@ def parser():
     org.add_argument("--json", dest="as_json", action="store_true", help="план в JSON")
     org.add_argument("--undo", nargs="?", const="", metavar="ПАРТИЯ",
                      help="вернуть файлы партии на место (без номера: последняя)")
-    rev = commands.add_parser("review", help="разбор файлов: что в Загрузках, Видео и "
-                              "Изображениях перенести или удалить (только совет)")
+    rev = commands.add_parser("review", help="разбор файлов: что в Загрузках, Видео, "
+                              "Изображениях и скриншотах перенести или удалить (только совет)")
     rev.add_argument("--full", action="store_true", help="показать все советы")
     rev.add_argument("--json", dest="as_json", action="store_true", help="вывод в JSON")
+    rev.add_argument("--screens", action="store_true",
+                     help="общий список скриншотов с телефона и ноутбука, новые сверху")
     tray = commands.add_parser("tray", help="значок в трее и окно со списком")
     tray.add_argument("--hidden", action="store_true", help="не показывать окно при запуске")
     upd = commands.add_parser("health", help="обновления, нужна ли перезагрузка, упавшие службы")
