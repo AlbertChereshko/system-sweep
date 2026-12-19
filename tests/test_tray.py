@@ -555,6 +555,34 @@ class Window(FakeSystem):
         show.assert_called_once_with(row.tip.path)
         self.assertTrue(row.tip.path.exists())
 
+    def test_review_screens_section_and_list(self):
+        self.review_fixture()
+        home = self.paths.home
+        (home / "Документы/Pictures/.stfolder").mkdir(parents=True)
+        shot = b"s" * 3000
+        keep = home / "Документы/Pictures/Screenshots/Screenshot_20261201-100000.jpg"
+        copy = home / "Изображения/Снимки экрана/копия.jpg"
+        for path in (keep, copy):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(shot)
+        os.utime(keep, (0, 0))
+        self.rpage.scan()
+        texts = [c.get_text() for c in self.rpage.rows.get_children()
+                 if isinstance(c, Gtk.Label)]
+        self.assertTrue(any(t.startswith("⇄ телефон: ~/Документы/Pictures/Screenshots")
+                            for t in texts))
+        self.assertIn("Одинаковых копий: 1 (3 КБ), советы по ним в «Дублях» выше.", texts)
+        rows = [c.tip for c in self.rpage.rows.get_children() if hasattr(c, "tip")]
+        self.assertIn(("копия.jpg", "dup", keep), [(t.path.name, t.action, t.target)
+                                                   for t in rows])
+        listing = self.rpage.shots.get_child().get_children()
+        self.assertEqual([r.shot.path for r in listing], [copy, keep])  # копия свежее
+        button = next(w for w in listing[0].get_children() if isinstance(w, Gtk.Button))
+        with mock.patch.object(tray, "show_in_files") as show:
+            button.clicked()
+        show.assert_called_once_with(copy)
+        self.assertTrue(keep.exists() and copy.exists())
+
     def test_review_tab_and_menu_item(self):
         self.window.notebook.set_current_page(0)
         with mock.patch.object(self.window, "present"), \

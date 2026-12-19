@@ -408,12 +408,14 @@ def show_in_files(path):
 
 
 class ReviewPage(Gtk.Box):
-    """Вкладка «Разбор файлов»: советы по Загрузкам, Видео и Изображениям. Только показ."""
+    """Вкладка «Разбор файлов»: советы по Загрузкам, Видео и Изображениям и общий список
+    скриншотов с телефона и ноутбука. Только показ."""
 
     def __init__(self, window):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
         self.win = window
         self.review = None
+        self.shots = None  # раскрывающийся общий список скриншотов
         self.looked = False
         self.scanning = False
         self.summary = label("Откройте вкладку, чтобы посмотреть папки.", hexpand=True)
@@ -444,7 +446,7 @@ class ReviewPage(Gtk.Box):
             return
         self.looked = self.scanning = True
         self.recheck.set_sensitive(False)
-        self.summary.set_text("Смотрю Загрузки, Видео и Изображения…")
+        self.summary.set_text("Смотрю Загрузки, Видео, Изображения и скриншоты…")
         home = self.win.app.paths.home
         work(lambda: review.build(home), self.scanned)
 
@@ -474,9 +476,80 @@ class ReviewPage(Gtk.Box):
             if len(tips) > REVIEW_SHOWN:
                 self.rows.pack_start(label(f"… и ещё {len(tips) - REVIEW_SHOWN}: все в консоли "
                                            "system-sweep review --full"), False, False, 0)
+        self.screens(found.screens, home)
         if found.errors:
             self.rows.pack_start(label(f"Не прочитано: {len(found.errors)} шт."), False, False, 0)
         self.rows.show_all()
+
+    def screens(self, found, home):
+        """Скриншоты с телефона и ноутбука: папки, копии и общий список, новые сверху."""
+        head = Gtk.Box(spacing=8, margin_top=6)
+        title = Gtk.Label(xalign=0, hexpand=True)
+        title.set_markup("<b>Скриншоты: телефон и ноутбук</b>")
+        head.pack_start(title, True, True, 0)
+        head.pack_start(Gtk.Label(label=f"{len(found.shots)} шт., "
+                                        f"{human(sum(s.size for s in found.shots))}"),
+                        False, False, 0)
+        self.rows.pack_start(head, False, False, 0)
+        if not found.folders:
+            self.rows.pack_start(label("Папок «Скриншоты», «Screenshots», «Снимки экрана» "
+                                       "не нашлось."), False, False, 0)
+            return
+        for folder in found.folders:
+            line = Gtk.Label(label=f"{'⇄ телефон' if folder.phone else 'ноутбук'}: "
+                                   f"{printable(review.short(folder.path, home))} · "
+                                   f"{folder.files} шт., {human(folder.size)}",
+                             xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE, margin_start=4,
+                             tooltip_text=printable(folder.path))
+            line.get_style_context().add_class("dim-label")
+            self.rows.pack_start(line, False, False, 0)
+        copies = found.copies()
+        text = (f"Одинаковых копий: {len(copies)} ({human(sum(s.size for s in copies))}), "
+                "советы по ним в «Дублях» выше." if copies
+                else "Одинаковых по содержимому скриншотов нет.")
+        self.rows.pack_start(label(text, margin_start=4), False, False, 0)
+        if not found.shots:
+            return
+        listing = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        # Колонки общего списка: одна ширина во всех строках.
+        self.date_column, self.source_column, self.copy_column, self.size_column = (
+            Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL) for _ in range(4))
+        for shot in found.shots[:REVIEW_SHOWN]:
+            listing.pack_start(self.shot_row(shot, home), False, False, 0)
+        if len(found.shots) > REVIEW_SHOWN:
+            listing.pack_start(label(f"… и ещё {len(found.shots) - REVIEW_SHOWN}: все в консоли "
+                                     "system-sweep review --screens"), False, False, 0)
+        self.shots = Gtk.Expander(label="Общий список (новые сверху)", margin_start=4)
+        self.shots.add(listing)
+        self.rows.pack_start(self.shots, False, False, 0)
+
+    def shot_row(self, shot, home):
+        when = Gtk.Label(label=time.strftime("%d.%m.%Y", time.localtime(shot.when)), xalign=0)
+        where = Gtk.Label(label="⇄ телефон" if shot.phone else "ноутбук", xalign=0)
+        self.date_column.add_widget(when)
+        self.source_column.add_widget(where)
+        name = Gtk.Label(label=printable(shot.path.name), xalign=0, hexpand=True,
+                         ellipsize=Pango.EllipsizeMode.MIDDLE,
+                         tooltip_text=printable(review.short(shot.path, home)))
+        show = Gtk.Button(label="Показать", relief=Gtk.ReliefStyle.NONE,
+                          tooltip_text="Открыть папку с этим файлом")
+        show.connect("clicked", lambda *_: show_in_files(shot.path))
+        box = Gtk.Box(spacing=8)
+        for widget in (when, where, name):
+            box.pack_start(widget, widget is name, True, 0)
+        copy = Gtk.Label(label="")  # пустая у оригинала, чтобы размеры шли ровно
+        self.copy_column.add_widget(copy)
+        if shot.same_as is not None:
+            copy.set_text("копия")
+            copy.set_tooltip_text("Такой же по содержимому: "
+                                  + printable(review.short(shot.same_as, home)))
+        box.pack_start(copy, False, True, 0)
+        size = Gtk.Label(label=human(shot.size), xalign=1)
+        self.size_column.add_widget(size)
+        box.pack_start(size, False, True, 0)
+        box.pack_start(show, False, False, 0)
+        box.shot = shot
+        return box
 
     def row(self, tip, home):
         name = Gtk.Label(label=printable(tip.path.name), xalign=0, hexpand=True,
