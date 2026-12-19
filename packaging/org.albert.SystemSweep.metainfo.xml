@@ -20,9 +20,10 @@
     <screenshot><image type="source">https://raw.githubusercontent.com/AlbertChereshko/system-sweep/main/docs/img/updates.png</image></screenshot>
     <screenshot><image type="source">https://raw.githubusercontent.com/AlbertChereshko/system-sweep/main/docs/img/order.png</image></screenshot>
     <screenshot><image type="source">https://raw.githubusercontent.com/AlbertChereshko/system-sweep/main/docs/img/review.png</image></screenshot>
+    <screenshot><image type="source">https://raw.githubusercontent.com/AlbertChereshko/system-sweep/main/docs/img/screens.png</image></screenshot>
   </screenshots>
   <content_rating type="oars-1.1"/>
   <launchable type="desktop-id">org.albert.SystemSweep.desktop</launchable>
   <provides><binary>system-sweep</binary></provides>
-  <releases><release version="0.6.0" date="2026-12-19"/><release version="0.5.0" date="2026-12-18"/><release version="0.4.0" date="2026-12-18"/><release version="0.3.0" date="2026-12-18"/><release version="0.2.0" date="2026-12-18"/><release version="0.1.0" date="2026-12-06"/></releases>
+  <releases><release version="0.7.0" date="2026-12-19"/><release version="0.6.0" date="2026-12-19"/><release version="0.5.0" date="2026-12-18"/><release version="0.4.0" date="2026-12-18"/><release version="0.3.0" date="2026-12-18"/><release version="0.2.0" date="2026-12-18"/><release version="0.1.0" date="2026-12-06"/></releases>
 </component>

@@ -2,10 +2,13 @@
 
 Без GTK. Только читает и советует: ни один файл здесь не перемещается и не удаляется.
 Папки берутся из ~/.config/user-dirs.dirs (XDG), русские и английские имена тоже смотрятся.
+С 0.7 ещё и скриншоты: папки «Скриншоты», «Screenshots», «Снимки экрана» на ноутбуке и
+из Syncthing (телефон) сводятся в один список, одинаковые находятся по содержимому.
 """
 
 import hashlib
 import os
+import re
 import shlex
 import tarfile
 import time
@@ -43,6 +46,16 @@ ARCHIVES = (".tar.gz", ".tar.xz", ".tar.zst", ".tar.bz2", ".tgz", ".tbz2", ".txz
             ".zip", ".7z", ".rar", ".tar")
 VIDEO = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".3gp", ".wmv", ".flv"}
 IMAGES = {".png", ".jpg", ".jpeg", ".webp", ".heic", ".gif", ".bmp", ".tif", ".tiff", ".svg"}
+# Папка скриншотов: «Скриншоты», «Скриншот», «Screenshots», «Screenshot», «Снимки экрана»,
+# и с хвостом после пробела или «_» («Screenshots_sorted», «Скриншоты 2025»).
+SCREEN_NAME = re.compile(r"(screen ?shots?|скриншоты?|снимки экрана)(?![^\W\d_])",
+                         re.IGNORECASE)
+SCREEN_DEPTH = 4       # насколько глубоко от домашней папки искать папки скриншотов
+SCREEN_LIMIT = 20000   # сколько папок обойти самое большее, чтобы поиск не затягивался
+SKIP_DIRS = {"node_modules", "__pycache__", "site-packages", "venv", "Secure", "keys"}
+MARKED = "к удалению"  # папка, которую пользователь сам пометил: копию оттуда не оставляем
+SHOT_DATE = re.compile(r"(?<!\d)(20[0-4]\d)[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])"
+                       r"(?:[-_ T]{0,3}([01]\d|2[0-3])[-_.:]?([0-5]\d)[-_.:]?([0-5]\d))?")
 DOCS = {".pdf", ".doc", ".docx", ".odt", ".xls", ".xlsx", ".ods", ".ppt", ".pptx", ".odp",
         ".txt", ".md", ".csv", ".epub", ".djvu", ".rtf"}
 
@@ -69,10 +82,37 @@ class Tip:
 
 
 @dataclass
+class ScreenFolder:
+    path: Path
+    phone: bool            # папка Syncthing: скриншоты с телефона
+    files: int = 0
+    size: int = 0
+
+
+@dataclass
+class Shot:
+    path: Path
+    size: int
+    when: float            # дата снимка из имени файла, иначе время изменения
+    phone: bool
+    same_as: Path = None   # такой же по содержимому файл, который остаётся
+
+
+@dataclass
+class Screens:
+    folders: list = field(default_factory=list)
+    shots: list = field(default_factory=list)   # один общий список, новые сверху
+
+    def copies(self):
+        return [shot for shot in self.shots if shot.same_as is not None]
+
+
+@dataclass
 class Review:
     folders: list = field(default_factory=list)
     tips: list = field(default_factory=list)
     errors: list = field(default_factory=list)  # (путь, почему не прочитали)
+    screens: Screens = field(default_factory=Screens)
 
     def by_action(self):
         groups = {action: [] for action in ACTIONS}
@@ -263,33 +303,48 @@ def _digest(path):
 
 
 def _keep_order(path, folders):
-    """Какой из одинаковых файлов оставить: не в Загрузках, в синхронизируемой папке, старший."""
+    """Какой из одинаковых файлов оставить: не из папки «К удалению», не в Загрузках,
+    в синхронизируемой папке (тогда на телефоне ничего не уйдёт), старший."""
+    marked = MARKED in str(path).casefold()
     in_downloads = any(f.key == "downloads" and path.is_relative_to(f.path) for f in folders)
     try:
         mtime = path.stat().st_mtime
     except OSError:
         mtime = 0
-    return (in_downloads, not synced(path), mtime, str(path))
+    return (marked, in_downloads, not synced(path), mtime, str(path))
 
 
-def duplicates(folders, errors):
-    """Группы одинаковых по содержимому файлов во всех папках (вглубь, без скрытых)."""
-    by_size = {}
-    for folder in folders:
-        for root, dirs, names in os.walk(folder.path):
-            dirs[:] = sorted(d for d in dirs if not d.startswith("."))  # .stfolder, .stversions
-            for name in names:
-                if name.startswith("."):
+def _walk_files(root):
+    """Все файлы под папкой, без скрытых (.stfolder, .stversions) и ссылок: (путь, stat)."""
+    for top, dirs, names in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        for name in sorted(names):
+            if name.startswith("."):
+                continue
+            path = Path(top, name)
+            try:
+                if path.is_symlink() or not path.is_file():
                     continue
-                path = Path(root, name)
-                try:
-                    if path.is_symlink() or not path.is_file():
-                        continue
-                    size = path.stat().st_size
-                except OSError:
-                    continue
-                if size >= DUP_MIN:
-                    by_size.setdefault(size, []).append(path)
+                st = path.stat()
+            except OSError:
+                continue
+            yield path, st
+
+
+def duplicates(folders, errors, extra=(), small=frozenset()):
+    """Группы одинаковых по содержимому файлов во всех папках (вглубь, без скрытых).
+
+    extra: ещё папки (скриншоты), small: файлы, которые сверяются и мельче DUP_MIN.
+    Файл, который виден из двух папок сразу, считается один раз.
+    """
+    by_size, seen = {}, set()
+    for root in [f.path for f in folders] + list(extra):
+        for path, st in _walk_files(root):
+            if (st.st_dev, st.st_ino) in seen:
+                continue
+            seen.add((st.st_dev, st.st_ino))
+            if st.st_size >= DUP_MIN or (st.st_size and path in small):
+                by_size.setdefault(st.st_size, []).append(path)
     groups = {}
     for size, paths in by_size.items():
         if len(paths) < 2:
@@ -305,6 +360,96 @@ def duplicates(folders, errors):
 
 def _folder_of(path, folders):
     return next((f.key for f in folders if path.is_relative_to(f.path)), "")
+
+
+# --- скриншоты ----------------------------------------------------------------
+
+def in_sync(path):
+    """Папка сама из Syncthing или лежит в такой."""
+    path = Path(path)
+    return (path / ".stfolder").exists() or synced(path)
+
+
+def find_screen_folders(home, depth=SCREEN_DEPTH, limit=SCREEN_LIMIT):
+    """Папки скриншотов в домашней папке, на глубину depth, без скрытых и чужих дисков.
+
+    Внутрь найденной папки не заходим: её подпапки (по месяцам и т. п.) входят в неё саму.
+    """
+    home = Path(home)
+    try:
+        device = home.stat().st_dev
+    except OSError:
+        return []
+    found, seen, stack, visited = [], set(), [(home, 0)], 0
+    while stack and visited < limit:
+        folder, level = stack.pop()
+        visited += 1
+        try:
+            with os.scandir(folder) as scan:
+                entries = sorted(scan, key=lambda e: e.name, reverse=True)
+        except OSError:
+            continue
+        for entry in entries:
+            name = entry.name
+            if name.startswith(".") or name in SKIP_DIRS:
+                continue
+            try:
+                if entry.is_symlink() or not entry.is_dir() or entry.stat().st_dev != device:
+                    continue
+            except OSError:
+                continue
+            path = Path(entry.path)
+            if SCREEN_NAME.match(name):
+                real = path.resolve()
+                if real not in seen:
+                    seen.add(real)
+                    found.append(ScreenFolder(path, in_sync(path)))
+            elif level + 1 < depth:
+                stack.append((path, level + 1))
+    return sorted(found, key=lambda f: (not f.phone, str(f.path)))
+
+
+def shot_time(path, mtime):
+    """Дата снимка: из имени (Screenshot_20261219-142233, «Снимок экрана от 2026-12-19
+    14-22-33»), иначе время изменения файла."""
+    found = SHOT_DATE.search(path.name)
+    if not found:
+        return mtime
+    parts = [int(x) for x in found.groups(default="0")]
+    try:
+        return time.mktime((*parts, 0, 0, -1))
+    except (OverflowError, ValueError):
+        return mtime
+
+
+def collect_shots(folders):
+    """Один общий список картинок и записей экрана из всех папок скриншотов."""
+    shots, seen = [], set()
+    for folder in folders:
+        for path, st in _walk_files(folder.path):
+            if path.suffix.lower() not in IMAGES | VIDEO or (st.st_dev, st.st_ino) in seen:
+                continue
+            seen.add((st.st_dev, st.st_ino))
+            shots.append(Shot(path, st.st_size, shot_time(path, st.st_mtime), folder.phone))
+            folder.files += 1
+            folder.size += st.st_size
+    shots.sort(key=lambda s: (-s.when, str(s.path)))
+    return shots
+
+
+def screens(home):
+    found = Screens(folders=find_screen_folders(home))
+    found.shots = collect_shots(found.folders)
+    return found
+
+
+def _shot_reason(extra, keep, folders):
+    def home_of(shot):
+        return next((f.path for f in folders if shot.path.is_relative_to(f.path)), None)
+    if home_of(extra) is not None and home_of(extra) == home_of(keep):
+        return "такой же скриншот уже есть в этой же папке"
+    return ("такой же скриншот есть в папке с телефона" if keep.phone
+            else "такой же скриншот есть в папке ноутбука")
 
 
 def build(home, clock=time.time):
@@ -333,10 +478,19 @@ def build(home, clock=time.time):
             if tip:
                 tip.folder = folder.key
                 review.tips.append(tip)
+    review.screens = screens(home)
+    shots = {shot.path: shot for shot in review.screens.shots}
     dup_paths = set()
-    for group in duplicates(review.folders, review.errors):
+    for group in duplicates(review.folders, review.errors,
+                            extra=[f.path for f in review.screens.folders], small=set(shots)):
         keep = group[0]
         for extra in group[1:]:
+            reason, folder = "такой же файл уже есть", _folder_of(extra, review.folders)
+            if extra in shots:
+                shots[extra].same_as = keep  # в общем списке пометка есть и у свежих
+                if keep in shots:
+                    reason = _shot_reason(shots[extra], shots[keep], review.screens.folders)
+                folder = folder or "screens"
             try:
                 st = extra.stat()
             except OSError:
@@ -344,8 +498,7 @@ def build(home, clock=time.time):
             if now - max(st.st_mtime, st.st_ctime) < FRESH:
                 continue
             dup_paths.add(extra)
-            review.tips.append(Tip("dup", extra, st.st_size, "такой же файл уже есть",
-                                   folder=_folder_of(extra, review.folders), target=keep))
+            review.tips.append(Tip("dup", extra, st.st_size, reason, folder=folder, target=keep))
     # Дубль важнее прочих советов по тому же файлу: его проще всего убрать.
     review.tips = [t for t in review.tips if t.action == "dup" or t.path not in dup_paths]
     for tip in review.tips:
@@ -379,8 +532,8 @@ def tip_line(tip, home, sync=True):
 
 
 def summary(review):
-    if not review.folders:
-        return "Папок Загрузки, Видео и Изображения не нашлось."
+    if not review.folders and not review.screens.folders:
+        return "Папок Загрузки, Видео, Изображения и скриншотов не нашлось."
     if not review.tips:
         return "Всё в порядке: советов нет."
     free = review.size("delete", "dup")
@@ -397,6 +550,43 @@ def summary(review):
     return text[:1].upper() + text[1:] + ("" if text.endswith(".") else ".")
 
 
+def source(phone):
+    return "телефон" if phone else "ноутбук"
+
+
+def screens_lines(found, home):
+    """Строки о скриншотах: папки, сколько всего и сколько копий."""
+    if not found.folders:
+        return ["Скриншоты: папок «Скриншоты», «Screenshots», «Снимки экрана» не нашлось."]
+    copies = found.copies()
+    lines = [f"Скриншоты: {len(found.shots)} шт., {human(sum(s.size for s in found.shots))}; "
+             f"одинаковых копий: {len(copies)} ({human(sum(s.size for s in copies))})"]
+    for folder in found.folders:
+        lines.append(f"  {source(folder.phone)}: {printable(short(folder.path, home))}: "
+                     f"{folder.files} шт., {human(folder.size)}")
+    return lines
+
+
+def shot_line(shot, home):
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(shot.when))
+    line = (f"{when}  {source(shot.phone):7}  {printable(short(shot.path, home))}  "
+            f"{human(shot.size)}")
+    if shot.same_as is not None:
+        line += f"  = копия {printable(short(shot.same_as, home))}"
+    return line
+
+
+def describe_screens(review, home):
+    """Общий список скриншотов с телефона и ноутбука, новые сверху (review --screens)."""
+    home = Path(home)
+    lines = screens_lines(review.screens, home)
+    if review.screens.shots:
+        lines.append("")
+        lines += [shot_line(shot, home) for shot in review.screens.shots]
+    lines += ["", "Только список: файлы не перемещаются и не удаляются."]
+    return "\n".join(lines)
+
+
 def describe(review, home, full=False, shown=10):
     home = Path(home)
     lines = []
@@ -404,8 +594,10 @@ def describe(review, home, full=False, shown=10):
         size = ("≥ " if folder.partial else "") + human(folder.size)
         lines.append(f"{folder.title} ({printable(short(folder.path, home))}): {size}, "
                      f"файлов: {folder.files}")
-    if review.folders:
-        lines.append("")
+    lines += screens_lines(review.screens, home)
+    if review.screens.shots:
+        lines.append("  общий список: system-sweep review --screens")
+    lines.append("")
     lines.append(summary(review))
     for action, tips in review.by_action().items():
         lines += ["", f"{ACTIONS[action]}: {len(tips)} шт., {human(sum(t.size for t in tips))}"]
@@ -428,4 +620,11 @@ def as_json(review):
                   "folder": t.folder, "target": str(t.target) if t.target else None,
                   "synced": t.synced} for t in review.tips],
         "errors": [[str(p), why] for p, why in review.errors],
+        "screens": {
+            "folders": [{"path": str(f.path), "phone": f.phone, "files": f.files,
+                         "size": f.size} for f in review.screens.folders],
+            "shots": [{"path": str(s.path), "size": s.size, "when": s.when, "phone": s.phone,
+                       "same_as": str(s.same_as) if s.same_as else None}
+                      for s in review.screens.shots],
+        },
     }
