@@ -19,6 +19,13 @@ _root="$(realpath "$startdir/..")"
 prepare() {
   # Сборка берёт ровно то, что лежит в папке проекта; пакет не должен попасть без иконок.
   test -f "$_root/data/icons/hicolor/scalable/apps/system-sweep.svg"
+  # Версия пакета должна совпадать с версией в коде, иначе pacman поставит старый номер.
+  local code_ver
+  code_ver="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' "$_root/sweep/__init__.py")"
+  if [[ "$code_ver" != "$pkgver" ]]; then
+    error "pkgver=$pkgver, а в sweep/__init__.py версия $code_ver. Поправьте одно из двух."
+    return 1
+  fi
 }
 
 package() {
