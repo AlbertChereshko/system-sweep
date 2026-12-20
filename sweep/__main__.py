@@ -7,7 +7,7 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
-from . import __version__, organizer, review, todo
+from . import __version__, done, organizer, review, todo
 from .cleaner import CLEANABLE, LogError, build_plan, elevate, execute
 from .scanner import SAFE, VIEW, Paths, reclaimable, run, scan
 from .text import SHOWN, describe, human, printable
@@ -230,6 +230,48 @@ def ask_rule(targets):
         return False
 
 
+def ask_done(moves):
+    try:
+        return input(f"Перенести {len(moves)} шт. в «{done.DONE_DIR}»? Ничего не удаляется, "
+                     "вернуть можно: system-sweep todo --undo-done. Напишите «да»: ") == "да"
+    except (EOFError, KeyboardInterrupt):
+        return False
+
+
+def move_done(home, confirm):
+    """Готовые по журналу скриншоты в «Можно удалить», после «да». Ничего не удаляется."""
+    found = review.screens(home)
+    plan = done.build_plan(found, home)
+    print(done.plan_text(plan, home) + "\n")
+    if not plan.moves or not confirm(plan.moves):
+        print("\nНичего не перенесено.")
+        return 0
+    paths = Paths(home=home)
+    try:
+        batch, moved, failed = done.execute(plan, paths)
+    except organizer.OrganizeError as exc:
+        print(printable(exc))
+        return 1
+    if moved:
+        print("\n" + done.moved_text([plan.shots[m.src] for m in moved])
+              + f" Вернуть: system-sweep todo --undo-done {batch}")
+    for move, why in failed:
+        print(f"  ошибка: {printable(move.src)}: {why}")
+    return 1 if failed else 0
+
+
+def undo_done(home, batch):
+    try:
+        back, skipped = done.undo(Paths(home=home), batch or None)
+    except organizer.OrganizeError as exc:
+        print(printable(exc))
+        return 1
+    print(f"Возвращено на место: {len(back)}")
+    for path, why in skipped:
+        print(f"  пропущено: {printable(path)}: {why}")
+    return 1 if skipped else 0
+
+
 def rule_targets(args, home):
     """Куда писать правило: названные файлы или CLAUDE.md и AGENTS.md агентов, которые есть."""
     if args.add_rule:
@@ -244,9 +286,14 @@ def rule_targets(args, home):
     return found
 
 
-def todo_cmd(args, home, confirm=ask_rule):
-    """Журнал задач по скриншотам: показ, дописать новые, правило для агентов."""
+def todo_cmd(args, home, confirm=ask_rule, confirm_done=ask_done):
+    """Журнал задач по скриншотам: показ, дописать новые, правило для агентов,
+    перенос готовых в «Можно удалить» и возврат."""
     home = Path(home)
+    if getattr(args, "move_done", False):
+        return move_done(home, confirm_done)
+    if getattr(args, "undo_done", None) is not None:
+        return undo_done(home, args.undo_done)
     path = review.journal_path(home)
     rule = todo.rule_text(path, home)
     if args.rule:
@@ -292,7 +339,8 @@ def todo_cmd(args, home, confirm=ask_rule):
     print(review.journal_line(found, home) if found.folders or found.journal.exists
           else "Папок скриншотов не нашлось.")
     for key in todo.STATUSES:
-        shots = [s for s in found.shots if s.status == key and s.same_as is None]
+        shots = [s for s in found.shots
+                 if s.status == key and s.same_as is None and not s.parked]
         if not shots or key == "none":
             continue
         print(f"\n{todo.STATUSES[key].capitalize()}: {len(shots)}")
@@ -304,10 +352,15 @@ def todo_cmd(args, home, confirm=ask_rule):
         print(f"\nВ журнале, но файла нет: {len(gone)}")
         for entry in gone:
             print(f"  строка {entry.line}: {printable(entry.name)}")
+    parked = found.parked()
+    if parked:
+        print(f"\nУже в «{done.DONE_DIR}»: {len(parked)}")
     missing = len(todo.new_shots(found.shots))
     if missing:
         print(f"\nНет в журнале: {missing}. Дописать их: system-sweep todo --add-new")
-    print("\nСкриншоты не перемещаются и не удаляются.")
+    if done.ready(found):
+        print(f"\nПеренести готовые в «{done.DONE_DIR}»: system-sweep todo --move-done")
+    print("\nБез --move-done скриншоты не перемещаются и не удаляются.")
     return 0
 
 
@@ -406,6 +459,11 @@ def parser():
     jot.add_argument("--add-rule", nargs="*", metavar="ФАЙЛ",
                      help="добавить правило в файлы (без них: ~/.claude/CLAUDE.md и "
                      "~/.codex/AGENTS.md), спросит «да»")
+    jot.add_argument("--move-done", action="store_true",
+                     help=f"перенести скриншоты со статусом «готово» в папку «{done.DONE_DIR}» "
+                     "рядом с ними (покажет список и спросит «да», ничего не удаляет)")
+    jot.add_argument("--undo-done", nargs="?", const="", metavar="ПАРТИЯ",
+                     help="вернуть перенесённое в «Можно удалить» на место (без номера: последний перенос)")
     jot.add_argument("--json", dest="as_json", action="store_true", help="вывод в JSON")
     tray = commands.add_parser("tray", help="значок в трее и окно со списком")
     tray.add_argument("--hidden", action="store_true", help="не показывать окно при запуске")

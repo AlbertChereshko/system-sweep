@@ -618,6 +618,67 @@ class Window(FakeSystem):
         launch.assert_called_once()
         self.assertTrue(launch.call_args[0][0].endswith("screenshots-todo.md"))
 
+    def done_fixture(self):
+        self.review_fixture()
+        home = self.paths.home
+        shot = home / "Скриншоты/готов.png"
+        shot.parent.mkdir(parents=True, exist_ok=True)
+        shot.write_bytes(b"a" * 50)
+        journal = home / "Документы/screenshots-todo.md"
+        journal.parent.mkdir(exist_ok=True)
+        journal.write_text("- [x] `готов.png` — кнопка в трее\n", encoding="utf-8")
+        return shot, home / "Скриншоты/Можно удалить/готов.png"
+
+    def test_review_done_move_asks_then_moves_and_undo_returns(self):
+        shot, target = self.done_fixture()
+        self.rpage.scan()
+        line = self.rpage.done_move.get_parent().get_children()[0]
+        self.assertEqual(line.get_text(), "«Можно удалить»: готово к переносу: 1")
+        self.assertEqual(self.rpage.done_move.get_label(), "Перенести готовые (1)…")
+        self.assertFalse(self.rpage.done_undo.get_sensitive())
+        self.dialog(Gtk.ResponseType.ACCEPT)
+        with mock.patch.object(self.window, "message") as message, \
+                mock.patch.object(self.app, "send_note") as note:
+            self.rpage.done_move.clicked()
+        self.assertFalse(shot.exists())
+        self.assertEqual(target.read_bytes(), b"a" * 50)
+        note.assert_called_once()
+        self.assertIn("Выполнено: кнопка в трее.", note.call_args[0][0])
+        self.assertIn("Выполнено: кнопка в трее.", message.call_args[0][1])
+        listing = self.rpage.shots.get_child().get_children()
+        self.assertEqual(listing[0].get_children()[2].get_text(), tray.SHOT_PARKED)
+        self.assertTrue(self.rpage.done_undo.get_sensitive())
+        self.assertFalse(self.rpage.done_move.get_sensitive())
+        with mock.patch.object(self.window, "message"):
+            self.rpage.done_undo.clicked()
+        self.assertTrue(shot.exists())
+        self.assertFalse(target.exists())
+
+    def test_review_done_move_cancel_moves_nothing(self):
+        shot, target = self.done_fixture()
+        self.rpage.scan()
+        self.dialog(Gtk.ResponseType.CANCEL)
+        with mock.patch.object(self.app, "send_note") as note:
+            self.rpage.done_move.clicked()
+        self.assertTrue(shot.exists())
+        self.assertFalse(target.exists())
+        note.assert_not_called()
+        self.assertTrue(self.rpage.done_move.get_sensitive())
+
+    def test_done_notification_once_per_task(self):
+        from sweep import review as rv
+        shot = rv.Shot(tray.Path("/x/готов.png"), 1, 0, False, status="done", task="кнопка")
+        notes = []
+        with mock.patch.object(self.app, "notify_done", notes.append), \
+                mock.patch.object(self.app, "screens_job", lambda home: rv.Screens(shots=[shot])):
+            self.app.check_done()
+            self.app.check_done()
+            shot.task = "другая задача"
+            self.app.check_done()
+        self.assertEqual([[s.path.name for s in n] for n in notes], [["готов.png"], ["готов.png"]])
+        self.assertTrue(tray.done.notify_text(notes[1]).startswith(
+            "Готово по 1 скриншоту: другая задача."))
+
     def test_review_tab_and_menu_item(self):
         self.window.notebook.set_current_page(0)
         with mock.patch.object(self.window, "present"), \

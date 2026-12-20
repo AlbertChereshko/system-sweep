@@ -5,6 +5,8 @@
 С 0.7 ещё и скриншоты: папки «Скриншоты», «Screenshots», «Снимки экрана» на ноутбуке и
 из Syncthing (телефон) сводятся в один список, одинаковые находятся по содержимому.
 С 0.8 у каждого скриншота статус из журнала задач screenshots-todo.md (см. todo.py).
+С 0.9 готовые скриншоты можно перенести в «Можно удалить» (см. done.py); здесь только
+пометка, что файл уже там.
 """
 
 import hashlib
@@ -56,6 +58,7 @@ SCREEN_DEPTH = 4       # насколько глубоко от домашней
 SCREEN_LIMIT = 20000   # сколько папок обойти самое большее, чтобы поиск не затягивался
 SKIP_DIRS = {"node_modules", "__pycache__", "site-packages", "venv", "Secure", "keys"}
 MARKED = "к удалению"  # папка, которую пользователь сам пометил: копию оттуда не оставляем
+PARKED = "Можно удалить"  # куда System Sweep 0.9 переносит готовые скриншоты (done.DONE_DIR)
 SHOT_DATE = re.compile(r"(?<!\d)(20[0-4]\d)[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])"
                        r"(?:[-_ T]{0,3}([01]\d|2[0-3])[-_.:]?([0-5]\d)[-_.:]?([0-5]\d))?")
 DOCS = {".pdf", ".doc", ".docx", ".odt", ".xls", ".xlsx", ".ods", ".ppt", ".pptx", ".odp",
@@ -100,6 +103,7 @@ class Shot:
     same_as: Path = None   # такой же по содержимому файл, который остаётся
     status: str = "none"   # статус из журнала задач: todo.STATUSES
     task: str = ""         # что сделать, из журнала
+    parked: bool = False   # уже в папке «Можно удалить»
 
 
 @dataclass
@@ -110,6 +114,9 @@ class Screens:
 
     def copies(self):
         return [shot for shot in self.shots if shot.same_as is not None]
+
+    def parked(self):
+        return [shot for shot in self.shots if shot.parked]
 
 
 @dataclass
@@ -310,7 +317,7 @@ def _digest(path):
 def _keep_order(path, folders):
     """Какой из одинаковых файлов оставить: не из папки «К удалению», не в Загрузках,
     в синхронизируемой папке (тогда на телефоне ничего не уйдёт), старший."""
-    marked = MARKED in str(path).casefold()
+    marked = MARKED in str(path).casefold() or PARKED in Path(path).parts
     in_downloads = any(f.key == "downloads" and path.is_relative_to(f.path) for f in folders)
     try:
         mtime = path.stat().st_mtime
@@ -435,7 +442,8 @@ def collect_shots(folders):
             if path.suffix.lower() not in IMAGES | VIDEO or (st.st_dev, st.st_ino) in seen:
                 continue
             seen.add((st.st_dev, st.st_ino))
-            shots.append(Shot(path, st.st_size, shot_time(path, st.st_mtime), folder.phone))
+            shots.append(Shot(path, st.st_size, shot_time(path, st.st_mtime), folder.phone,
+                              parked=PARKED in path.relative_to(folder.path).parts))
             folder.files += 1
             folder.size += st.st_size
     shots.sort(key=lambda s: (-s.when, str(s.path)))
@@ -593,6 +601,10 @@ def screens_lines(found, home):
     for folder in found.folders:
         lines.append(f"  {source(folder.phone)}: {printable(short(folder.path, home))}: "
                      f"{folder.files} шт., {human(folder.size)}")
+    parked = found.parked()
+    if parked:
+        lines.append(f"  уже в «{PARKED}»: {len(parked)} шт., "
+                     f"{human(sum(s.size for s in parked))}")
     journal = journal_line(found, home)
     if journal:
         lines.append("  " + journal)
@@ -601,7 +613,7 @@ def screens_lines(found, home):
 
 def shot_line(shot, home):
     when = time.strftime("%Y-%m-%d %H:%M", time.localtime(shot.when))
-    status = todo.STATUSES[shot.status]
+    status = f"в «{PARKED}»" if shot.parked else todo.STATUSES[shot.status]
     line = (f"{when}  {source(shot.phone):7}  {status:13}  {printable(short(shot.path, home))}  "
             f"{human(shot.size)}")
     if shot.same_as is not None:
@@ -618,7 +630,8 @@ def describe_screens(review, home):
     if review.screens.shots:
         lines.append("")
         lines += [shot_line(shot, home) for shot in review.screens.shots]
-    lines += ["", "Только список: файлы не перемещаются и не удаляются."]
+    lines += ["", "Только список: файлы не перемещаются и не удаляются. Перенести готовые в "
+              f"«{PARKED}»: system-sweep todo --move-done"]
     return "\n".join(lines)
 
 
@@ -660,7 +673,7 @@ def as_json(review):
                          "size": f.size} for f in review.screens.folders],
             "shots": [{"path": str(s.path), "size": s.size, "when": s.when, "phone": s.phone,
                        "same_as": str(s.same_as) if s.same_as else None,
-                       "status": s.status, "task": s.task}
+                       "status": s.status, "task": s.task, "parked": s.parked}
                       for s in review.screens.shots],
             "journal": _journal_json(review.screens),
         },

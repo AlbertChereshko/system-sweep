@@ -306,15 +306,16 @@ def _record(stream, **data):
     os.fsync(stream.fileno())
 
 
-def execute(moves, paths, clock=time.time, fresh=None):
+def execute(moves, paths, clock=time.time, fresh=None, journal=None):
     """Переносит выбранное. Запись в журнале идёт до переноса; нет журнала, нет переноса.
 
     Возвращает (batch, сделано, ошибки). Откат: undo(paths, batch).
+    journal: свой файл журнала (у «Можно удалить» он отдельный), иначе organize.jsonl.
     """
     batch = time.strftime("%Y%m%d-%H%M%S", time.localtime(clock())) + f"-{os.getpid()}"
     fresh = FRESH if fresh is None else fresh
     home = paths.home.resolve()
-    journal = journal_file(paths)
+    journal = journal or journal_file(paths)
     done, failed = [], []
     with contextlib.ExitStack() as stack:
         try:
@@ -350,8 +351,8 @@ def execute(moves, paths, clock=time.time, fresh=None):
     return batch, done, failed
 
 
-def _journal_lines(paths):
-    for line in journal_file(paths).read_text(encoding="utf-8").splitlines():
+def _journal_lines(paths, journal=None):
+    for line in (journal or journal_file(paths)).read_text(encoding="utf-8").splitlines():
         try:
             data = json.loads(line)
         except ValueError:
@@ -360,10 +361,10 @@ def _journal_lines(paths):
             yield data
 
 
-def last_batch(paths):
+def last_batch(paths, journal=None):
     """Последняя партия, где что-то перенесено и которую ещё не вернули целиком."""
     try:
-        records = list(_journal_lines(paths))
+        records = list(_journal_lines(paths, journal))
     except OSError:
         return None
     undone = {r["batch"] for r in records if r.get("undone")}
@@ -373,11 +374,12 @@ def last_batch(paths):
     return None
 
 
-def undo(paths, batch=None):
+def undo(paths, batch=None, journal=None):
     """Возвращает файлы партии на место. Возвращает (возвращено, пропущено)."""
-    batch = batch or last_batch(paths)
+    journal = journal or journal_file(paths)
+    batch = batch or last_batch(paths, journal)
     try:
-        lines = journal_file(paths).read_text(encoding="utf-8").splitlines()
+        lines = journal.read_text(encoding="utf-8").splitlines()
     except OSError as exc:
         raise OrganizeError(f"журнала нет: {exc}") from exc
     home = paths.home.resolve()
@@ -425,7 +427,7 @@ def undo(paths, batch=None):
             skipped.append((dst, printable(exc)))
     if back and not skipped:
         try:
-            with open(journal_file(paths), "a", encoding="utf-8") as stream:
+            with open(journal, "a", encoding="utf-8") as stream:
                 _record(stream, batch=batch, undone=True)
         except OSError:
             pass  # откат сделан; метка нужна только окну
@@ -648,12 +650,13 @@ def restore_trashed(paths, data):
     return None
 
 
-def last_info(paths):
+def last_info(paths, journal=None):
     """(партия, сколько файлов перенесено) последней партии, которую можно откатить."""
-    batch = last_batch(paths)
+    batch = last_batch(paths, journal)
     if not batch:
         return None
-    count = sum(1 for data in _journal_lines(paths) if data["batch"] == batch and data.get("done"))
+    count = sum(1 for data in _journal_lines(paths, journal)
+                if data["batch"] == batch and data.get("done"))
     return batch, count
 
 
