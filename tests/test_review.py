@@ -289,7 +289,7 @@ class Screens(Base):
         self.assertIn("одинаковых копий: 1", text)
         self.assertIn("  телефон: ~/Документы/Pictures/Screenshots: 1 шт.", text)
         listing = review.describe_screens(found, self.home)
-        self.assertIn("ноутбук  ~/Скриншоты/b.png", listing)
+        self.assertIn("ноутбук  нет в журнале  ~/Скриншоты/b.png", listing)
         self.assertIn("= копия ~/Документы/Pictures/Screenshots/a.png", listing)
         self.assertIn("Только список", listing)
 

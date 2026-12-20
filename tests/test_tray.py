@@ -583,6 +583,41 @@ class Window(FakeSystem):
         show.assert_called_once_with(copy)
         self.assertTrue(keep.exists() and copy.exists())
 
+    def test_review_journal_statuses_and_add_new(self):
+        self.review_fixture()
+        home = self.paths.home
+        done = home / "Скриншоты/готов.png"
+        fresh = home / "Скриншоты/новый.png"
+        for path, data in ((done, b"a" * 50), (fresh, b"b" * 60)):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        os.utime(done, (0, 0))
+        journal = home / "Документы/screenshots-todo.md"
+        journal.parent.mkdir()
+        journal.write_text("- [x] `готов.png` — кнопка в трее\n", encoding="utf-8")
+        self.rpage.scan()
+        line = self.rpage.journal_add.get_parent().get_children()[0]
+        self.assertEqual(line.get_text(), "Журнал задач: готово 1, нет в журнале 1")
+        self.assertIn("~/Документы/screenshots-todo.md", line.get_tooltip_text())
+        self.assertEqual(self.rpage.journal_add.get_label(), "Дописать новые (1)")
+        self.assertTrue(self.rpage.journal_open.get_sensitive())
+        listing = self.rpage.shots.get_child().get_children()
+        statuses = {r.shot.path.name: r.get_children()[2].get_text() for r in listing}
+        self.assertEqual(statuses, {"новый.png": "—", "готов.png": "✓ готово"})
+        self.assertEqual(listing[1].get_children()[2].get_tooltip_text(),
+                         "Готово: кнопка в трее")
+        self.rpage.journal_add.clicked()
+        self.assertTrue(journal.read_text(encoding="utf-8").startswith(
+            "- [x] `готов.png` — кнопка в трее\n\n## Новые скриншоты, "))
+        self.assertIn("- [ ] `новый.png` — \n", journal.read_text(encoding="utf-8"))
+        self.assertEqual(self.rpage.journal_add.get_label(), "Дописать новые")
+        self.assertFalse(self.rpage.journal_add.get_sensitive())
+        self.assertTrue(done.exists() and fresh.exists())
+        with mock.patch.object(tray.Gio.AppInfo, "launch_default_for_uri") as launch:
+            self.rpage.journal_open.clicked()
+        launch.assert_called_once()
+        self.assertTrue(launch.call_args[0][0].endswith("screenshots-todo.md"))
+
     def test_review_tab_and_menu_item(self):
         self.window.notebook.set_current_page(0)
         with mock.patch.object(self.window, "present"), \

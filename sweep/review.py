@@ -4,6 +4,7 @@
 Папки берутся из ~/.config/user-dirs.dirs (XDG), русские и английские имена тоже смотрятся.
 С 0.7 ещё и скриншоты: папки «Скриншоты», «Screenshots», «Снимки экрана» на ноутбуке и
 из Syncthing (телефон) сводятся в один список, одинаковые находятся по содержимому.
+С 0.8 у каждого скриншота статус из журнала задач screenshots-todo.md (см. todo.py).
 """
 
 import hashlib
@@ -16,6 +17,7 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import todo
 from .scanner import tree_size
 from .text import human, plural, printable
 
@@ -96,12 +98,15 @@ class Shot:
     when: float            # дата снимка из имени файла, иначе время изменения
     phone: bool
     same_as: Path = None   # такой же по содержимому файл, который остаётся
+    status: str = "none"   # статус из журнала задач: todo.STATUSES
+    task: str = ""         # что сделать, из журнала
 
 
 @dataclass
 class Screens:
     folders: list = field(default_factory=list)
     shots: list = field(default_factory=list)   # один общий список, новые сверху
+    journal: todo.Journal = None                 # журнал задач screenshots-todo.md
 
     def copies(self):
         return [shot for shot in self.shots if shot.same_as is not None]
@@ -437,9 +442,16 @@ def collect_shots(folders):
     return shots
 
 
+def journal_path(home):
+    """Где журнал задач по скриншотам: «Документы/screenshots-todo.md» или $SYSTEM_SWEEP_TODO."""
+    return todo.default_path(home, target_dir(home, "documents"))
+
+
 def screens(home):
     found = Screens(folders=find_screen_folders(home))
     found.shots = collect_shots(found.folders)
+    found.journal = todo.load(journal_path(home))
+    todo.mark(found.shots, found.journal)
     return found
 
 
@@ -554,8 +566,25 @@ def source(phone):
     return "телефон" if phone else "ноутбук"
 
 
+def journal_line(found, home):
+    """«Журнал задач: ~/Документы/screenshots-todo.md: готово 2, ждёт 5, нет в журнале 40»."""
+    journal = found.journal
+    if journal is None:
+        return ""
+    where = printable(short(journal.path, home))
+    if journal.error:
+        return f"Журнал задач: {where}: не прочитан ({journal.error})"
+    if not journal.exists:
+        return (f"Журнал задач: {where}: ещё нет (создать: system-sweep todo --add-new)")
+    line = f"Журнал задач: {where}: {todo.counts_text(found.shots)}"
+    gone = journal.orphans(found.shots)
+    if gone:
+        line += f"; строк без файла: {len(gone)}"
+    return line
+
+
 def screens_lines(found, home):
-    """Строки о скриншотах: папки, сколько всего и сколько копий."""
+    """Строки о скриншотах: папки, сколько всего, сколько копий, журнал задач."""
     if not found.folders:
         return ["Скриншоты: папок «Скриншоты», «Screenshots», «Снимки экрана» не нашлось."]
     copies = found.copies()
@@ -564,15 +593,21 @@ def screens_lines(found, home):
     for folder in found.folders:
         lines.append(f"  {source(folder.phone)}: {printable(short(folder.path, home))}: "
                      f"{folder.files} шт., {human(folder.size)}")
+    journal = journal_line(found, home)
+    if journal:
+        lines.append("  " + journal)
     return lines
 
 
 def shot_line(shot, home):
     when = time.strftime("%Y-%m-%d %H:%M", time.localtime(shot.when))
-    line = (f"{when}  {source(shot.phone):7}  {printable(short(shot.path, home))}  "
+    status = todo.STATUSES[shot.status]
+    line = (f"{when}  {source(shot.phone):7}  {status:13}  {printable(short(shot.path, home))}  "
             f"{human(shot.size)}")
     if shot.same_as is not None:
         line += f"  = копия {printable(short(shot.same_as, home))}"
+    if shot.task:
+        line += f"  · {printable(shot.task)}"
     return line
 
 
@@ -624,7 +659,19 @@ def as_json(review):
             "folders": [{"path": str(f.path), "phone": f.phone, "files": f.files,
                          "size": f.size} for f in review.screens.folders],
             "shots": [{"path": str(s.path), "size": s.size, "when": s.when, "phone": s.phone,
-                       "same_as": str(s.same_as) if s.same_as else None}
+                       "same_as": str(s.same_as) if s.same_as else None,
+                       "status": s.status, "task": s.task}
                       for s in review.screens.shots],
+            "journal": _journal_json(review.screens),
         },
     }
+
+
+def _journal_json(found):
+    journal = found.journal
+    if journal is None:
+        return None
+    return {"path": str(journal.path), "exists": journal.exists, "error": journal.error or None,
+            "counts": todo.counts(found.shots),
+            "orphans": [{"line": e.line, "name": e.name, "status": e.status, "task": e.task}
+                        for e in journal.orphans(found.shots)]}
