@@ -10,7 +10,7 @@ from pathlib import Path
 from . import __version__, done, organizer, review, todo
 from .cleaner import CLEANABLE, LogError, build_plan, elevate, execute
 from .scanner import SAFE, VIEW, Paths, reclaimable, run, scan
-from .text import SHOWN, describe, human, printable
+from .text import SHOWN, describe, human, plural, printable
 
 
 def report(items):
@@ -272,6 +272,51 @@ def undo_done(home, batch):
     return 1 if skipped else 0
 
 
+def ask_trash_done(plan):
+    phone = len(plan.phone())
+    warn = (f" {phone} из них {plural(phone, 'удалится', 'удалятся', 'удалятся')} и на "
+            "телефоне (там корзины нет)." if phone else "")
+    try:
+        return input(f"Убрать {len(plan.items)} шт. из «{done.DONE_DIR}» в корзину ноутбука?"
+                     f"{warn} Вернуть можно: system-sweep todo --undo-trash. "
+                     "Напишите «да»: ") == "да"
+    except (EOFError, KeyboardInterrupt):
+        return False
+
+
+def trash_done(home, confirm):
+    """Файлы из «Можно удалить» в корзину, после списка и «да». Не навсегда."""
+    plan = done.build_trash(review.screens(home), home)
+    print(done.trash_text(plan, home) + "\n")
+    if not plan.items or not confirm(plan):
+        print("\nНичего не удалено.")
+        return 0
+    paths = Paths(home=home)
+    try:
+        batch, gone, failed = done.execute_trash(plan, paths)
+    except organizer.OrganizeError as exc:
+        print(printable(exc))
+        return 1
+    if gone:
+        print("\n" + done.trashed_text(gone)
+              + f" Из консоли: system-sweep todo --undo-trash {batch}")
+    for item, why in failed:
+        print(f"  ошибка: {printable(item.path)}: {why}")
+    return 1 if failed else 0
+
+
+def undo_trash(home, batch):
+    try:
+        back, skipped = done.undo_trash(Paths(home=home), batch or None)
+    except organizer.OrganizeError as exc:
+        print(printable(exc))
+        return 1
+    print(f"Возвращено из корзины в «{done.DONE_DIR}»: {len(back)}")
+    for path, why in skipped:
+        print(f"  пропущено: {printable(path)}: {why}")
+    return 1 if skipped else 0
+
+
 def rule_targets(args, home):
     """Куда писать правило: названные файлы или CLAUDE.md и AGENTS.md агентов, которые есть."""
     if args.add_rule:
@@ -286,14 +331,18 @@ def rule_targets(args, home):
     return found
 
 
-def todo_cmd(args, home, confirm=ask_rule, confirm_done=ask_done):
+def todo_cmd(args, home, confirm=ask_rule, confirm_done=ask_done, confirm_trash=ask_trash_done):
     """Журнал задач по скриншотам: показ, дописать новые, правило для агентов,
-    перенос готовых в «Можно удалить» и возврат."""
+    перенос готовых в «Можно удалить», удаление оттуда в корзину и возврат."""
     home = Path(home)
     if getattr(args, "move_done", False):
         return move_done(home, confirm_done)
     if getattr(args, "undo_done", None) is not None:
         return undo_done(home, args.undo_done)
+    if getattr(args, "trash_done", False):
+        return trash_done(home, confirm_trash)
+    if getattr(args, "undo_trash", None) is not None:
+        return undo_trash(home, args.undo_trash)
     path = review.journal_path(home)
     rule = todo.rule_text(path, home)
     if args.rule:
@@ -360,7 +409,11 @@ def todo_cmd(args, home, confirm=ask_rule, confirm_done=ask_done):
         print(f"\nНет в журнале: {missing}. Дописать их: system-sweep todo --add-new")
     if done.ready(found):
         print(f"\nПеренести готовые в «{done.DONE_DIR}»: system-sweep todo --move-done")
-    print("\nБез --move-done скриншоты не перемещаются и не удаляются.")
+    doomed = done.build_trash(found, home)
+    if doomed.items:
+        print(f"\nВ «{done.DONE_DIR}» файлов: {len(doomed.items)}, {human(doomed.size())}. "
+              "Убрать их в корзину: system-sweep todo --trash-done")
+    print("\nБез --move-done и --trash-done скриншоты не перемещаются и не удаляются.")
     return 0
 
 
@@ -464,6 +517,11 @@ def parser():
                      "рядом с ними (покажет список и спросит «да», ничего не удаляет)")
     jot.add_argument("--undo-done", nargs="?", const="", metavar="ПАРТИЯ",
                      help="вернуть перенесённое в «Можно удалить» на место (без номера: последний перенос)")
+    jot.add_argument("--trash-done", action="store_true",
+                     help=f"убрать файлы из «{done.DONE_DIR}» в корзину ноутбука (покажет список, "
+                     "сколько удалится и на телефоне, и спросит «да»)")
+    jot.add_argument("--undo-trash", nargs="?", const="", metavar="ПАРТИЯ",
+                     help=f"вернуть удалённое из корзины в «{done.DONE_DIR}» (без номера: последнее)")
     jot.add_argument("--json", dest="as_json", action="store_true", help="вывод в JSON")
     tray = commands.add_parser("tray", help="значок в трее и окно со списком")
     tray.add_argument("--hidden", action="store_true", help="не показывать окно при запуске")

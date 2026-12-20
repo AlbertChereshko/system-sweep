@@ -423,7 +423,7 @@ def open_file(path):
 class ReviewPage(Gtk.Box):
     """Вкладка «Разбор файлов»: советы по Загрузкам, Видео и Изображениям и общий список
     скриншотов с телефона и ноутбука. Двигает только готовые скриншоты в «Можно удалить»,
-    по кнопке и после диалога со списком; ничего не удаляет."""
+    а оттуда в корзину (1.0), по кнопкам и после диалога со списком; сам ничего не удаляет."""
 
     def __init__(self, window):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
@@ -442,8 +442,8 @@ class ReviewPage(Gtk.Box):
         scroll.add(self.rows)
         self.pack_start(scroll, True, True, 0)
         bottom = Gtk.Box(spacing=8)
-        note = label("Ничего не удаляется. Переносит только «Перенести готовые…» после «да».",
-                     hexpand=True)
+        note = label("Сам ничего не трогает: «Перенести готовые…» и «В корзину…» работают "
+                     "только после «да».", hexpand=True)
         note.get_style_context().add_class("dim-label")
         self.recheck = Gtk.Button(label="Проверить")
         self.recheck.connect("clicked", lambda *_: self.scan())
@@ -598,7 +598,115 @@ class ReviewPage(Gtk.Box):
         box.pack_start(line, True, True, 0)
         box.pack_start(self.done_move, False, False, 0)
         box.pack_start(self.done_undo, False, False, 0)
+        both = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        both.pack_start(box, False, False, 0)
+        both.pack_start(self.trash_row(found), False, False, 0)
+        return both
+
+    def trash_row(self, found):
+        """1.0: сколько лежит в «Можно удалить», кнопки «В корзину…» и «Вернуть из корзины»."""
+        home = self.win.app.paths.home
+        try:
+            plan = done.build_trash(found, home)
+        except OSError:
+            plan = done.TrashPlan()
+        count, phone = len(plan.items), len(plan.phone())
+        if count:
+            text = f"В «{done.DONE_DIR}»: {count} шт., {human(plan.size())}"
+            if phone:
+                text += f", на телефоне тоже удалятся: {phone}"
+        else:
+            text = f"В «{done.DONE_DIR}» пусто"
+        line = Gtk.Label(label=text, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END,
+                         tooltip_text="Файлы из этих папок уходят в корзину ноутбука только по "
+                         "кнопке, после списка. Что лежит в папке Syncthing, удалится и на телефоне.")
+        self.trash_button = Gtk.Button(label=f"В корзину ({count})…" if count else "В корзину…",
+                                       relief=Gtk.ReliefStyle.NONE,
+                                       tooltip_text="Покажет список и сколько удалится на телефоне, "
+                                       "уберёт в корзину после «да»")
+        self.trash_button.set_sensitive(bool(count))
+        self.trash_button.connect("clicked", lambda *_: self.ask_trash_done())
+        info = done.trash_last_info(self.win.app.paths)
+        self.trash_undo = Gtk.Button(label="Вернуть из корзины", relief=Gtk.ReliefStyle.NONE,
+                                     tooltip_text=f"Вернуть последнее удалённое в «{done.DONE_DIR}»"
+                                     + (f" ({info[1]} шт., {organizer.batch_time(info[0])})"
+                                        if info else ""))
+        self.trash_undo.set_sensitive(bool(info))
+        self.trash_undo.connect("clicked", lambda *_: self.ask_undo_trash())
+        box = Gtk.Box(spacing=8, margin_start=4)
+        box.pack_start(line, True, True, 0)
+        box.pack_start(self.trash_button, False, False, 0)
+        box.pack_start(self.trash_undo, False, False, 0)
         return box
+
+    def ask_trash_done(self):
+        """Список собирается заново: в папке могло что-то поменяться после проверки."""
+        self.trash_button.set_sensitive(False)
+        home = self.win.app.paths.home
+        work(lambda: done.build_trash(review.screens(home), home), self.trash_plan_ready)
+
+    def trash_plan_ready(self, plan, error):
+        if error:
+            self.summary.set_text(f"Не удалось собрать список: {printable(error)}")
+            self.trash_button.set_sensitive(True)
+            return
+        home = self.win.app.paths.home
+        if not plan.items:
+            self.win.message("Удалять нечего", done.trash_text(plan, home), Gtk.MessageType.INFO)
+            self.scan()
+            return
+        phone = len(plan.phone())
+        title = (f"В корзину? {phone} {plural(phone, 'удалится', 'удалятся', 'удалятся')} "
+                 "и на телефоне" if phone else "Убрать в корзину?")
+        if not self.win.order.confirm(title, done.confirm_text(plan),
+                                      done.trash_text(plan, home),
+                                      f"В корзину ({len(plan.items)})"):
+            self.trash_button.set_sensitive(True)
+            return
+        self.win.set_busy(f"Убираю «{done.DONE_DIR}» в корзину…")
+        paths = self.win.app.paths
+        work(lambda: done.execute_trash(plan, paths), self.trash_finished)
+
+    def trash_finished(self, result, error):
+        self.win.set_busy()
+        if error:
+            self.win.message("Удаление остановлено", printable(error), Gtk.MessageType.ERROR)
+        else:
+            _batch, gone, failed = result
+            text = done.trashed_text(gone) if gone else "Ничего не удалено."
+            if gone:
+                self.win.app.send_note(text, title=f"«{done.DONE_DIR}»: в корзине")
+            if failed:
+                text += f"\nОсталось на месте: {len(failed)}"
+                text += "".join(f"\n{printable(i.path.name)}: {why}" for i, why in failed[:SHOWN])
+            self.win.message("Готово", text, Gtk.MessageType.INFO)
+        self.scan()
+
+    def ask_undo_trash(self):
+        info = done.trash_last_info(self.win.app.paths)
+        if not info:
+            return
+        batch, count = info
+        if self.win.order.confirm("Вернуть из корзины?",
+                                  f"Вернуть {count} шт. ({organizer.batch_time(batch)}) из "
+                                  f"корзины в «{done.DONE_DIR}»? Файлы из папки Syncthing "
+                                  "снова уйдут и на телефон.", "", "Вернуть"):
+            self.win.set_busy("Возвращаю из корзины…")
+            paths = self.win.app.paths
+            work(lambda: done.undo_trash(paths, batch), self.trash_undone)
+
+    def trash_undone(self, result, error):
+        self.win.set_busy()
+        if error:
+            self.win.message("Возврат остановлен", printable(error), Gtk.MessageType.ERROR)
+        else:
+            back, skipped = result
+            text = f"Возвращено в «{done.DONE_DIR}»: {len(back)}."
+            if skipped:
+                text += f"\nНе вернулось: {len(skipped)}"
+                text += "".join(f"\n{printable(p)}: {why}" for p, why in skipped[:SHOWN])
+            self.win.message("Готово", text, Gtk.MessageType.INFO)
+        self.scan()
 
     def ask_move_done(self):
         """Список собирается заново: журнал могли поменять после проверки."""
@@ -1066,6 +1174,7 @@ class App(Gtk.Application):
         self.notification = None
         self.order_notification = None
         self.done_notification = None
+        self.trash_notification = None
         self.screens_job = review.screens
 
     def do_startup(self):
@@ -1415,14 +1524,22 @@ class App(Gtk.Application):
             self.check()  # обновить цифры после чистки
 
     def check_done(self):
-        """Тихо смотрит журнал скриншотов: есть ли новые «готово». Ничего не двигает."""
+        """Тихо смотрит журнал скриншотов: есть ли новые «готово» и что лежит в «Можно удалить».
+        Ничего не двигает и не удаляет: только напоминает."""
         home = self.paths.home
-        work(lambda: done.ready(self.screens_job(home)), self.done_checked)
 
-    def done_checked(self, shots, error):
+        def job():
+            found = self.screens_job(home)
+            return done.ready(found), done.build_trash(found, home)
+
+        work(job, self.done_checked)
+
+    def done_checked(self, result, error):
         if error:
             print(f"журнал скриншотов не проверен: {printable(error)}", file=sys.stderr)
             return
+        shots, doomed = result
+        self.remind_trash(doomed)
         seen = schedule.load(self.paths).get("done_seen")
         fresh = done.unseen(shots or [], seen if isinstance(seen, list) else [])
         if not fresh:
@@ -1430,6 +1547,24 @@ class App(Gtk.Application):
         schedule.save(self.paths, done_seen=done.remember(fresh, seen if isinstance(seen, list)
                                                           else []))
         self.notify_done(fresh)
+
+    def remind_trash(self, plan):
+        """Раз в неделю: «в «Можно удалить» N файлов». Удаляет только кнопка в окне."""
+        if not plan.items or not done.remind_due(schedule.load(self.paths).get("trash_reminded"),
+                                                 time.time()):
+            return
+        schedule.save(self.paths, trash_reminded=time.time())
+        self.notify_trash(plan)
+
+    def notify_trash(self, plan):
+        note = Notify.Notification.new(f"«{done.DONE_DIR}»", done.remind_text(plan), APP_ICON)
+        if "actions" in (Notify.get_server_caps() or []):
+            note.add_action("open", "Посмотреть", lambda *_: self.window.show_review())
+        try:
+            note.show()
+        except GLib.Error as exc:
+            print(f"уведомление не показано: {exc.message}", file=sys.stderr)
+        self.trash_notification = note  # иначе кнопка в уведомлении перестанет работать
 
     def notify_done(self, shots):
         note = Notify.Notification.new("Скриншоты: готово", done.notify_text(shots), APP_ICON)
