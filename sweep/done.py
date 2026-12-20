@@ -1,7 +1,11 @@
-"""«Можно удалить»: готовые по журналу скриншоты переезжают в отдельную папку.
+"""«Можно удалить»: готовые по журналу скриншоты переезжают в отдельную папку,
+а оттуда, в 1.0, по кнопке в корзину.
 
-Без GTK. Ничего не удаляет. Переносит только по команде пользователя (кнопка в окне или
+Без GTK. Сам ничего не удаляет. Переносит только по команде пользователя (кнопка в окне или
 `system-sweep todo --move-done` с вопросом «да»), пишет свой журнал и умеет вернуть всё назад.
+В корзину (freedesktop, не навсегда) кладёт только кнопка «В корзину…» или
+`system-sweep todo --trash-done` с вопросом «да»; перед этим показывает, сколько файлов
+удалится и на телефоне через Syncthing. Вернуть: «Вернуть из корзины» или `todo --undo-trash`.
 
 Куда: папка «Можно удалить» внутри той же папки скриншотов, где лежит файл. Так файл с
 телефона не выходит из папки Syncthing: для Syncthing это переименование, а не удаление,
@@ -21,7 +25,7 @@ from pathlib import Path
 from . import organizer
 from .text import human, plural, printable
 
-DONE_DIR = "Можно удалить"
+DONE_DIR = organizer.PARKED_DIR  # «Можно удалить»
 RULE = "done"  # пометка партии в журнале переносов
 # Где Syncthing держит настройки: новые версии в ~/.local/state, старые в ~/.config.
 SYNC_CONFIGS = (".local/state/syncthing/config.xml", ".config/syncthing/config.xml")
@@ -337,3 +341,222 @@ def remember(shots, seen):
     known = set(keys)
     keys += [k for k in map(seen_key, shots) if k not in known]
     return keys[-SEEN_LIMIT:]
+
+
+# --- 1.0: из «Можно удалить» в корзину -----------------------------------------------
+
+TRASH_KIND = "parked"  # вид в журнале корзины (organizer.trash_one проверяет его по-своему)
+REMIND_EVERY = 7 * 24 * 3600  # напоминание «есть что удалить» не чаще раза в неделю
+
+
+def trash_journal(paths):
+    """Свой журнал корзины: «Вернуть» переноса и откат «Порядка в папках» его не трогают."""
+    return paths.home / ".local/state/system-sweep/done-trash.jsonl"
+
+
+@dataclass
+class Doomed:
+    path: Path
+    size: int
+    stamp: tuple                # (inode, размер, mtime_ns): перед удалением файл сверяется
+    sync: SyncFolder = None     # папка Syncthing, если файл в ней
+    phone: bool = False         # Syncthing удалит его и на телефоне
+
+
+@dataclass
+class TrashPlan:
+    items: list = field(default_factory=list)   # Doomed, по папкам и именам
+    syncs: list = field(default_factory=list)   # SyncFolder, которых касается удаление
+
+    def phone(self):
+        return [item for item in self.items if item.phone]
+
+    def size(self, items=None):
+        return sum(item.size for item in (self.items if items is None else items))
+
+
+def _service_name(name):
+    """Служебные и временные файлы: .stignore, .nomedia, .syncthing.*.tmp, ~syncthing~*."""
+    return name.startswith((".", "~syncthing~"))
+
+
+def parked_dirs(found):
+    """Папки «Можно удалить» в корне каждой папки скриншотов (как их создаёт 0.9)."""
+    out, seen = [], set()
+    for folder in found.folders:
+        path = Path(folder.path) / DONE_DIR
+        try:
+            if path.is_symlink() or not path.is_dir():
+                continue
+            real = path.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if real not in seen:
+            seen.add(real)
+            out.append(path)
+    return out
+
+
+def deletes_on_phone(sync):
+    """Удалит ли Syncthing файл и на телефоне, если его удалить на ноутбуке."""
+    if sync is None or sync.ignored:
+        return False
+    return sync.kind not in ("receiveonly", "receiveencrypted")
+
+
+def build_trash(found, home, config=None):
+    """Что ушло бы в корзину: обычные файлы прямо в папках «Можно удалить». Ничего не трогает."""
+    config = sync_config(home) if config is None else config
+    plan, syncs = TrashPlan(), {}
+    for folder in parked_dirs(found):
+        root = sync_root(folder)
+        sync = None
+        if root is not None:
+            key = (root, ignored(root, folder))  # .stignore может касаться одной папки из двух
+            if key not in syncs:
+                try:
+                    real = root.resolve()
+                except (OSError, RuntimeError):
+                    real = root
+                kind, label = config.get(real, ("", ""))
+                syncs[key] = SyncFolder(root, kind, label, ignored=key[1])
+            sync = syncs[key]
+        try:
+            with os.scandir(folder) as scan:
+                entries = sorted(scan, key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in entries:
+            if _service_name(entry.name):
+                continue
+            try:
+                if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                    continue  # подпапки и ссылки не трогаем
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            plan.items.append(Doomed(Path(entry.path), st.st_size,
+                                     (st.st_ino, st.st_size, st.st_mtime_ns), sync))
+    for item in plan.items:
+        item.phone = deletes_on_phone(item.sync)
+    used = {id(item.sync) for item in plan.items if item.sync is not None}
+    plan.syncs = [s for s in syncs.values() if id(s) in used]
+    return plan
+
+
+def _files(count):
+    return f"{count} {plural(count, 'файл', 'файла', 'файлов')}"
+
+
+def trash_note(sync):
+    """Что будет на телефоне при удалении, простыми словами."""
+    name = f"«{sync.label}»" if sync.label else printable(sync.root.name)
+    if sync.ignored:
+        return (f"Папка {name} (Syncthing): «{DONE_DIR}» попадает под .stignore, Syncthing её "
+                "не передаёт. Файлы удалятся только на ноутбуке.")
+    if sync.kind in ("receiveonly", "receiveencrypted"):
+        return (f"Папка {name} в Syncthing {SYNC_KINDS[sync.kind]}: ноутбук не отправляет "
+                "изменения, на телефоне файлы останутся. Syncthing на ноутбуке покажет "
+                "«Локальные изменения»; «Отменить локальные изменения» там скачает файлы "
+                "с телефона обратно.")
+    kind = SYNC_KINDS.get(sync.kind)
+    head = (f"Папка {name} в Syncthing {kind}" if kind
+            else f"Папка {name} в Syncthing (режим не прочитан, считаю «Отправка и приём»)")
+    return (f"{head}: Syncthing удалит эти файлы и на телефоне. Корзины там нет: файл "
+            "пропадёт с телефона сразу, если в Syncthing на телефоне для этой папки не "
+            "включено «Версионирование файлов». Вернуть можно из корзины ноутбука "
+            "(«Вернуть из корзины»): тогда Syncthing снова отправит файл на телефон, "
+            f"в «{DONE_DIR}». Если на телефоне эта папка «Только отправка», телефон "
+            "удаление не примет и файл там останется.")
+
+
+def confirm_text(plan):
+    """Главная строка диалога: сколько, куда и что будет на телефоне."""
+    count, phone = len(plan.items), plan.phone()
+    text = (f"{_files(count).capitalize()} ({human(plan.size())}) из «{DONE_DIR}» уйдут "
+            "в корзину ноутбука. ")
+    if phone:
+        text += (f"{len(phone)} из них Syncthing удалит и на телефоне, корзины там нет: "
+                 "вернуть их можно только из корзины ноутбука.")
+    else:
+        text += "На телефоне ничего не удалится."
+    return text
+
+
+def trash_text(plan, home, full=True, shown=10):
+    """Список для диалога и консоли: по папкам, с пометкой, что удалится и на телефоне."""
+    home = Path(home)
+    if not plan.items:
+        return f"В «{DONE_DIR}» пусто: удалять нечего."
+    phone = plan.phone()
+    lines = [f"В корзину: {_files(len(plan.items))}, {human(plan.size())}"]
+    lines.append(f"Из них удалятся и на телефоне: {len(phone)}" if phone
+                 else "На телефоне ничего не удалится.")
+    folder, listed = None, 0
+    for item in plan.items:
+        if not full and listed >= shown:
+            lines.append(f"  … и ещё {len(plan.items) - listed}")
+            break
+        if item.path.parent != folder:
+            folder = item.path.parent
+            lines.append(f"  {printable(_short(folder, home))}/")
+        mark = "  ⇄ и на телефоне" if item.phone else ""
+        lines.append(f"    {printable(item.path.name)}  {human(item.size)}{mark}")
+        listed += 1
+    for sync in plan.syncs:
+        lines += ["", trash_note(sync)]
+    lines += ["", "Файлы лежат в корзине ноутбука, пока её не очистить. Вернуть: «Вернуть из "
+              "корзины» во вкладке «Разбор файлов» или system-sweep todo --undo-trash."]
+    return "\n".join(lines)
+
+
+def execute_trash(plan, paths, clock=None):
+    """В корзину по плану, со сверкой каждого файла; журнал пишется до переноса.
+
+    Возвращает (партия, удалено: [Doomed], ошибки: [(Doomed, почему)])."""
+    by_path = {item.path: item for item in plan.items}
+    items = [organizer.Trash(TRASH_KIND, item.path, None, item.size, item.stamp)
+             for item in plan.items]
+    kwargs = {"clock": clock} if clock else {}
+    batch, done, failed = organizer.execute_trash(items, paths, journal=trash_journal(paths),
+                                                  **kwargs)
+    return (batch, [by_path[t.path] for t in done],
+            [(by_path[t.path], why) for t, why in failed])
+
+
+def undo_trash(paths, batch=None):
+    """Достаёт партию из корзины обратно в «Можно удалить». (возвращено, пропущено)."""
+    return organizer.undo(paths, batch, journal=trash_journal(paths))
+
+
+def trash_last_info(paths):
+    return organizer.last_info(paths, journal=trash_journal(paths))
+
+
+def trashed_text(items):
+    """Итог для уведомления и окна."""
+    count, phone = len(items), sum(1 for item in items if item.phone)
+    text = (f"В корзину {plural(count, 'убран', 'убрано', 'убрано')} {_files(count)} "
+            f"из «{DONE_DIR}», {human(sum(item.size for item in items))}.")
+    if phone:
+        text += f" На телефоне Syncthing тоже удалит: {phone}."
+    return text + " Вернуть: «Вернуть из корзины»."
+
+
+def remind_text(plan):
+    """Напоминание при ежедневной проверке: сам System Sweep ничего не удаляет."""
+    text = f"В «{DONE_DIR}» {_files(len(plan.items))}, {human(plan.size())}."
+    phone = plan.phone()
+    if phone:
+        text += (f" {len(phone)} из них {plural(len(phone), 'удалится', 'удалятся', 'удалятся')}"
+                 " и на телефоне.")
+    return text + " Удалить в корзину можно кнопкой во вкладке «Разбор файлов»."
+
+
+def remind_due(last, now):
+    """Пора ли напомнить: прошло REMIND_EVERY с прошлого раза (или напоминаний не было)."""
+    try:
+        last = float(last)
+    except (TypeError, ValueError):
+        return True
+    return last > now or now - last >= REMIND_EVERY  # время ушло назад: считаем, что пора

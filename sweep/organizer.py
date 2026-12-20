@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import time
 import urllib.parse
 from dataclasses import dataclass, field, replace
@@ -33,6 +34,7 @@ HOME_GROUPS = (("Архив/security-first-2026-12",
 SECRET = {"Secure", "keys", ".ssh", ".gnupg", ".config", ".local", ".git-credentials"}  # не трогаем никогда
 # Папки, которые пользователь сам пометил «к удалению» прежней сортировкой.
 MARKED_DIRS = ("Документы/Pictures/Screenshots_sorted/99 К удалению",)
+PARKED_DIR = "Можно удалить"  # папка готовых скриншотов (done.DONE_DIR), вид корзины «parked»
 TRASH_KINDS = {"dups": "Дубли (оставляем по одному)", "junk": "Мусор (*.bak и подобное)",
                "marked": "Папка «К удалению»"}
 LOOK_ONLY = (("Корзина", ".local/share/Trash"), ("Выгрузка Viber", "viber2"),
@@ -446,6 +448,7 @@ class Trash:
     path: Path
     keep: Path = None  # для дубля: файл, который остаётся
     size: int = 0
+    stamp: tuple = None  # (inode, размер, mtime_ns) на момент показа: файл не подменили
 
 
 def build_trash_plan(paths, kinds, clock=time.time, fresh=None, plan=None):
@@ -566,6 +569,15 @@ def trash_one(paths, item, clock=time.time, fresh=None):
         if (keep is None or keep.is_symlink() or not keep.is_file() or not path.is_file()
                 or keep.stat().st_size != path.stat().st_size or _digest(keep) != _digest(path)):
             raise OSError("оригинала нет или содержимое уже отличается")
+    if item.kind == "parked":  # файл из «Можно удалить» (System Sweep 1.0)
+        try:
+            st = path.lstat()
+        except OSError as exc:
+            raise OSError("файла уже нет") from exc
+        if not stat.S_ISREG(st.st_mode) or path.parent.name != PARKED_DIR:
+            raise OSError(f"это не обычный файл в «{PARKED_DIR}»")
+        if item.stamp is not None and (st.st_ino, st.st_size, st.st_mtime_ns) != tuple(item.stamp):
+            raise OSError("файл изменился после показа списка")
     if item.kind == "marked":
         if not any(path == (home / rel) for rel in MARKED_DIRS):
             raise OSError("не та папка")
@@ -596,13 +608,16 @@ def trash_one(paths, item, clock=time.time, fresh=None):
     return name
 
 
-def execute_trash(items, paths, clock=time.time, fresh=None):
-    """В корзину по списку; запись в журнале до переноса. Возвращает (партия, сделано, ошибки)."""
+def execute_trash(items, paths, clock=time.time, fresh=None, journal=None):
+    """В корзину по списку; запись в журнале до переноса. Возвращает (партия, сделано, ошибки).
+
+    journal: свой файл журнала (у «Можно удалить» он отдельный), иначе organize.jsonl.
+    """
     batch = time.strftime("%Y%m%d-%H%M%S", time.localtime(clock())) + f"-{os.getpid()}"
     done, failed = [], []
     with contextlib.ExitStack() as stack:
         try:
-            journal = journal_file(paths)
+            journal = journal or journal_file(paths)
             journal.parent.mkdir(parents=True, exist_ok=True)
             stream = stack.enter_context(open(journal, "a", encoding="utf-8"))
         except OSError as exc:

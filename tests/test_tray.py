@@ -679,6 +679,79 @@ class Window(FakeSystem):
         self.assertTrue(tray.done.notify_text(notes[1]).startswith(
             "Готово по 1 скриншоту: другая задача."))
 
+    def trash_fixture(self):
+        self.review_fixture()
+        doomed = self.paths.home / "Скриншоты/Можно удалить/старый.png"
+        doomed.parent.mkdir(parents=True, exist_ok=True)
+        doomed.write_bytes(b"d" * 40)
+        return doomed
+
+    def test_review_trash_asks_then_trashes_and_undo_returns(self):
+        doomed = self.trash_fixture()
+        self.rpage.scan()
+        line = self.rpage.trash_button.get_parent().get_children()[0]
+        self.assertEqual(line.get_text(), "В «Можно удалить»: 1 шт., 40 Б")
+        self.assertEqual(self.rpage.trash_button.get_label(), "В корзину (1)…")
+        self.assertFalse(self.rpage.trash_undo.get_sensitive())
+        self.dialog(Gtk.ResponseType.ACCEPT)
+        with mock.patch.object(self.window.order, "confirm", wraps=self.window.order.confirm) as ask, \
+                mock.patch.object(self.window, "message") as message, \
+                mock.patch.object(self.app, "send_note") as note:
+            self.rpage.trash_button.clicked()
+        title, text, details, button = ask.call_args[0]
+        self.assertEqual((title, button), ("Убрать в корзину?", "В корзину (1)"))
+        self.assertIn("На телефоне ничего не удалится.", text)
+        self.assertIn("старый.png", details)
+        self.assertFalse(doomed.exists())
+        trashed = self.paths.home / ".local/share/Trash/files/старый.png"
+        self.assertEqual(trashed.read_bytes(), b"d" * 40)
+        note.assert_called_once()
+        self.assertIn("В корзину убран 1 файл", message.call_args[0][1])
+        self.assertTrue(self.rpage.trash_undo.get_sensitive())
+        self.assertFalse(self.rpage.trash_button.get_sensitive())
+        with mock.patch.object(self.window, "message"):
+            self.rpage.trash_undo.clicked()
+        self.assertEqual(doomed.read_bytes(), b"d" * 40)
+        self.assertFalse(trashed.exists())
+
+    def test_review_trash_cancel_keeps_files(self):
+        doomed = self.trash_fixture()
+        self.rpage.scan()
+        self.dialog(Gtk.ResponseType.CANCEL)
+        with mock.patch.object(self.app, "send_note") as note:
+            self.rpage.trash_button.clicked()
+        self.assertTrue(doomed.exists())
+        note.assert_not_called()
+        self.assertTrue(self.rpage.trash_button.get_sensitive())
+
+    def test_review_trash_title_warns_about_phone(self):
+        doomed = self.trash_fixture()
+        (self.paths.home / "Скриншоты/.stfolder").mkdir()
+        self.rpage.scan()
+        line = self.rpage.trash_button.get_parent().get_children()[0]
+        self.assertIn("на телефоне тоже удалятся: 1", line.get_text())
+        self.dialog(Gtk.ResponseType.CANCEL)
+        with mock.patch.object(self.window.order, "confirm", return_value=False) as ask:
+            self.rpage.trash_button.clicked()
+        self.assertEqual(ask.call_args[0][0], "В корзину? 1 удалится и на телефоне")
+        self.assertIn("Syncthing удалит и на телефоне", ask.call_args[0][1])
+        self.assertTrue(doomed.exists())
+
+    def test_trash_reminder_once_a_week_and_never_deletes(self):
+        doomed = self.trash_fixture()
+        notes = []
+        with mock.patch.object(self.app, "notify_trash", notes.append), \
+                mock.patch.object(self.app, "notify_done"):
+            self.app.check_done()
+            self.app.check_done()
+        self.assertEqual([len(n.items) for n in notes], [1])
+        self.assertTrue(doomed.exists())
+        tray.schedule.save(self.paths, trash_reminded=0)
+        with mock.patch.object(self.app, "notify_trash", notes.append), \
+                mock.patch.object(self.app, "notify_done"):
+            self.app.check_done()
+        self.assertEqual(len(notes), 2)
+
     def test_review_tab_and_menu_item(self):
         self.window.notebook.set_current_page(0)
         with mock.patch.object(self.window, "present"), \

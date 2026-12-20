@@ -631,7 +631,8 @@ def describe_screens(review, home):
         lines.append("")
         lines += [shot_line(shot, home) for shot in review.screens.shots]
     lines += ["", "Только список: файлы не перемещаются и не удаляются. Перенести готовые в "
-              f"«{PARKED}»: system-sweep todo --move-done"]
+              f"«{PARKED}»: system-sweep todo --move-done; убрать оттуда в корзину: "
+              "system-sweep todo --trash-done"]
     return "\n".join(lines)
 
 
