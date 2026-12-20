@@ -17,7 +17,7 @@ gi.require_version("Notify", "0.7")
 gi.require_version("Pango", "1.0")
 from gi.repository import AppIndicator3, Gio, GLib, GObject, Gtk, Notify, Pango
 
-from . import health, history, nightly, organizer, review, schedule, todo
+from . import done, health, history, nightly, organizer, review, schedule, todo
 from .cleaner import (
     ROOT_ACTIONS,
     Busy,
@@ -409,6 +409,7 @@ def show_in_files(path):
 
 SHOT_STATUS = {"done": "✓ готово", "doing": "в работе", "todo": "ждёт", "skip": "не задача",
                "none": "—"}
+SHOT_PARKED = "✓ можно удалить"  # уже в папке «Можно удалить»
 
 
 def open_file(path):
@@ -421,7 +422,8 @@ def open_file(path):
 
 class ReviewPage(Gtk.Box):
     """Вкладка «Разбор файлов»: советы по Загрузкам, Видео и Изображениям и общий список
-    скриншотов с телефона и ноутбука. Только показ."""
+    скриншотов с телефона и ноутбука. Двигает только готовые скриншоты в «Можно удалить»,
+    по кнопке и после диалога со списком; ничего не удаляет."""
 
     def __init__(self, window):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
@@ -440,7 +442,7 @@ class ReviewPage(Gtk.Box):
         scroll.add(self.rows)
         self.pack_start(scroll, True, True, 0)
         bottom = Gtk.Box(spacing=8)
-        note = label("Только советы: здесь ничего не перемещается и не удаляется.",
+        note = label("Ничего не удаляется. Переносит только «Перенести готовые…» после «да».",
                      hexpand=True)
         note.get_style_context().add_class("dim-label")
         self.recheck = Gtk.Button(label="Проверить")
@@ -521,6 +523,7 @@ class ReviewPage(Gtk.Box):
                 else "Одинаковых по содержимому скриншотов нет.")
         self.rows.pack_start(label(text, margin_start=4), False, False, 0)
         self.rows.pack_start(self.journal_row(found, home), False, False, 0)
+        self.rows.pack_start(self.done_row(found), False, False, 0)
         if not found.shots:
             return
         listing = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
@@ -568,6 +571,106 @@ class ReviewPage(Gtk.Box):
         box.pack_start(self.journal_open, False, False, 0)
         return box
 
+    def done_row(self, found):
+        """Готовые скриншоты: сколько ждут переноса, сколько уже в «Можно удалить», кнопки."""
+        ready, parked = done.ready(found), found.parked()
+        parts = [f"готово к переносу: {len(ready)}" if ready else "готовых к переносу нет"]
+        if parked:
+            parts.append(f"уже там: {len(parked)}")
+        line = Gtk.Label(label=f"«{done.DONE_DIR}»: " + ", ".join(parts), xalign=0, hexpand=True,
+                         ellipsize=Pango.EllipsizeMode.END,
+                         tooltip_text="Скриншоты со статусом «готово» переезжают в папку "
+                         f"«{done.DONE_DIR}» рядом с ними. Ничего не удаляется.")
+        self.done_move = Gtk.Button(label=f"Перенести готовые ({len(ready)})…" if ready
+                                    else "Перенести готовые…", relief=Gtk.ReliefStyle.NONE,
+                                    tooltip_text="Покажет список и что будет на телефоне, "
+                                    "перенесёт после «да»")
+        self.done_move.set_sensitive(bool(ready))
+        self.done_move.connect("clicked", lambda *_: self.ask_move_done())
+        info = done.last_info(self.win.app.paths)
+        self.done_undo = Gtk.Button(label="Вернуть", relief=Gtk.ReliefStyle.NONE,
+                                    tooltip_text="Вернуть последний перенос на прежние места"
+                                    + (f" ({info[1]} шт., {organizer.batch_time(info[0])})"
+                                       if info else ""))
+        self.done_undo.set_sensitive(bool(info))
+        self.done_undo.connect("clicked", lambda *_: self.ask_undo_done())
+        box = Gtk.Box(spacing=8, margin_start=4)
+        box.pack_start(line, True, True, 0)
+        box.pack_start(self.done_move, False, False, 0)
+        box.pack_start(self.done_undo, False, False, 0)
+        return box
+
+    def ask_move_done(self):
+        """Список собирается заново: журнал могли поменять после проверки."""
+        self.done_move.set_sensitive(False)
+        home = self.win.app.paths.home
+        work(lambda: done.build_plan(review.screens(home), home), self.done_plan_ready)
+
+    def done_plan_ready(self, plan, error):
+        if error:
+            self.summary.set_text(f"Не удалось собрать список: {printable(error)}")
+            self.done_move.set_sensitive(True)
+            return
+        home = self.win.app.paths.home
+        if not plan.moves:
+            self.win.message("Переносить нечего", done.plan_text(plan, home),
+                             Gtk.MessageType.INFO)
+            self.scan()
+            return
+        if not self.win.order.confirm(
+                f"Перенести в «{done.DONE_DIR}»?",
+                f"{len(plan.moves)} {plural(len(plan.moves), 'скриншот', 'скриншота', 'скриншотов')} "
+                f"со статусом «готово» переедут в папку «{done.DONE_DIR}» рядом с ними. "
+                "Ничего не удаляется, «Вернуть» вернёт их на место.",
+                done.plan_text(plan, home), "Перенести"):
+            self.done_move.set_sensitive(True)
+            return
+        self.win.set_busy("Переношу готовые скриншоты…")
+        paths = self.win.app.paths
+        work(lambda: (plan, done.execute(plan, paths)), self.done_moved)
+
+    def done_moved(self, result, error):
+        self.win.set_busy()
+        if error:
+            self.win.message("Перенос остановлен", printable(error), Gtk.MessageType.ERROR)
+        else:
+            plan, (_batch, moved, failed) = result
+            shots = [plan.shots[m.src] for m in moved]
+            text = done.moved_text(shots) if shots else "Ничего не перенесено."
+            if shots:
+                self.win.app.send_note(text, title="Скриншоты: готово")
+            if failed:
+                text += f"\nНе перенесено: {len(failed)}"
+                text += "".join(f"\n{printable(m.src.name)}: {why}" for m, why in failed[:SHOWN])
+            self.win.message("Готово", text, Gtk.MessageType.INFO)
+        self.scan()
+
+    def ask_undo_done(self):
+        info = done.last_info(self.win.app.paths)
+        if not info:
+            return
+        batch, count = info
+        if self.win.order.confirm("Вернуть перенос?",
+                                  f"Вернуть {count} шт. из «{done.DONE_DIR}» "
+                                  f"({organizer.batch_time(batch)}) на прежние места?",
+                                  "", "Вернуть"):
+            self.win.set_busy("Возвращаю…")
+            paths = self.win.app.paths
+            work(lambda: done.undo(paths, batch), self.done_undone)
+
+    def done_undone(self, result, error):
+        self.win.set_busy()
+        if error:
+            self.win.message("Возврат остановлен", printable(error), Gtk.MessageType.ERROR)
+        else:
+            back, skipped = result
+            text = f"Возвращено: {len(back)}."
+            if skipped:
+                text += f"\nОсталось в «{done.DONE_DIR}»: {len(skipped)}"
+                text += "".join(f"\n{printable(p)}: {why}" for p, why in skipped[:SHOWN])
+            self.win.message("Готово", text, Gtk.MessageType.INFO)
+        self.scan()
+
     def add_to_journal(self, path, shots):
         self.journal_add.set_sensitive(False)
         work(lambda: todo.add_new(path, shots), self.journal_added)
@@ -582,9 +685,12 @@ class ReviewPage(Gtk.Box):
     def shot_row(self, shot, home):
         when = Gtk.Label(label=time.strftime("%d.%m.%Y", time.localtime(shot.when)), xalign=0)
         where = Gtk.Label(label="⇄ телефон" if shot.phone else "ноутбук", xalign=0)
-        status = Gtk.Label(label=SHOT_STATUS[shot.status], xalign=0,
+        status = Gtk.Label(label=SHOT_PARKED if shot.parked else SHOT_STATUS[shot.status],
+                           xalign=0,
                            tooltip_text=(f"{todo.STATUSES[shot.status].capitalize()}"
-                                         + (f": {printable(shot.task)}" if shot.task else "")))
+                                         + (f": {printable(shot.task)}" if shot.task else "")
+                                         + (f"; лежит в «{done.DONE_DIR}»" if shot.parked
+                                            else "")))
         self.date_column.add_widget(when)
         self.source_column.add_widget(where)
         self.status_column.add_widget(status)
@@ -959,6 +1065,8 @@ class App(Gtk.Application):
         self.window = None
         self.notification = None
         self.order_notification = None
+        self.done_notification = None
+        self.screens_job = review.screens
 
     def do_startup(self):
         Gtk.Application.do_startup(self)
@@ -1149,6 +1257,7 @@ class App(Gtk.Application):
         self.show_total(snapshot)
         if notify:
             self.nightly_news()
+            self.check_done()
         if notify and schedule.order_due(self.paths):
             self.check_order()
         if notify and schedule.quiet_enabled(self.paths) \
@@ -1305,8 +1414,35 @@ class App(Gtk.Application):
         if not isinstance(error, Busy):
             self.check()  # обновить цифры после чистки
 
-    def send_note(self, text):
-        note = Notify.Notification.new("system-sweep", text, APP_ICON)
+    def check_done(self):
+        """Тихо смотрит журнал скриншотов: есть ли новые «готово». Ничего не двигает."""
+        home = self.paths.home
+        work(lambda: done.ready(self.screens_job(home)), self.done_checked)
+
+    def done_checked(self, shots, error):
+        if error:
+            print(f"журнал скриншотов не проверен: {printable(error)}", file=sys.stderr)
+            return
+        seen = schedule.load(self.paths).get("done_seen")
+        fresh = done.unseen(shots or [], seen if isinstance(seen, list) else [])
+        if not fresh:
+            return
+        schedule.save(self.paths, done_seen=done.remember(fresh, seen if isinstance(seen, list)
+                                                          else []))
+        self.notify_done(fresh)
+
+    def notify_done(self, shots):
+        note = Notify.Notification.new("Скриншоты: готово", done.notify_text(shots), APP_ICON)
+        if "actions" in (Notify.get_server_caps() or []):
+            note.add_action("open", "Посмотреть", lambda *_: self.window.show_review())
+        try:
+            note.show()
+        except GLib.Error as exc:
+            print(f"уведомление не показано: {exc.message}", file=sys.stderr)
+        self.done_notification = note  # иначе кнопка в уведомлении перестанет работать
+
+    def send_note(self, text, title="system-sweep"):
+        note = Notify.Notification.new(title, text, APP_ICON)
         try:
             note.show()
         except GLib.Error as exc:
