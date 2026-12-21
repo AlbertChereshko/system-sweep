@@ -17,7 +17,7 @@ gi.require_version("Notify", "0.7")
 gi.require_version("Pango", "1.0")
 from gi.repository import AppIndicator3, Gio, GLib, GObject, Gtk, Notify, Pango
 
-from . import done, health, history, nightly, organizer, review, schedule, todo
+from . import autoinstall, done, health, history, nightly, organizer, review, schedule, todo
 from .cleaner import (
     ROOT_ACTIONS,
     Busy,
@@ -1058,6 +1058,7 @@ class App(Gtk.Application):
         self.health_job = health_job
         self.flatpak_job = health.flatpak_auto_update
         self.nightly_load = nightly.load
+        self.auto_setting = lambda: autoinstall.load_setting(nightly.Places().auto)
         self.nightly_note = None
         self.snapshot = None
         self.health = None
@@ -1192,17 +1193,28 @@ class App(Gtk.Application):
         night = label(f"Ночное обслуживание: {nightly_timer_state()}")
         night_note = label("Раз в сутки от root: быстрые зеркала рядом (раз в неделю), заранее "
                            "скачанные обновления pacman, кэш пакетов (2 версии) и журнал до 200 МБ. "
-                           "Ничего не ставит и не удаляет пакеты. Включить в терминале:\n"
+                           "Пакеты не ставит, если не включена автоустановка. Включить в терминале:\n"
                            "sudo systemctl enable --now system-sweep-nightly.timer\n"
                            "Быстрая загрузка pacman: sudo system-sweep tune-pacman",
                            max_width_chars=48, selectable=True)
         night_note.get_style_context().add_class("dim-label")
         night_note.set_margin_start(24)
+        enabled = self.auto_setting().enabled
+        auto = label(f"Автоустановка обновлений: {'включена' if enabled else 'выключена'}")
+        auto_note = label("Ночью ставит скачанные обновления pacman целиком (pacman -Syu), только от "
+                          "сети, при свободном месте и без новых новостей Arch; если pacman о чём-то "
+                          "спросил бы, останавливается и пишет в уведомлении. AUR не трогает, "
+                          "не перезагружает. "
+                          + ("Выключить: sudo system-sweep auto-install --off" if enabled
+                             else "Включить: sudo system-sweep auto-install --on"),
+                          max_width_chars=48, selectable=True)
+        auto_note.get_style_context().add_class("dim-label")
+        auto_note.set_margin_start(24)
         box = dialog.get_content_area()
         box.set_spacing(8)
         for child in (row, note, Gtk.Separator(), order_row, Gtk.Separator(),
                       quiet, quiet_row, quiet_note, Gtk.Separator(), flatpak, flatpak_note,
-                      Gtk.Separator(), night, night_note):
+                      Gtk.Separator(), night, night_note, auto, auto_note):
             child.set_margin_start(12)
             child.set_margin_end(12)
             box.pack_start(child, False, False, 0)
@@ -1278,16 +1290,27 @@ class App(Gtk.Application):
             return
         schedule.save(self.paths, nightly_seen=result.time)
         # Пропуск из-за лимитного трафика и пустая ночь не стоят уведомления.
-        if result.skipped or not (result.downloaded or result.freed >= NIGHTLY_WORTH or result.errors):
+        installing = result.installed or result.install_skipped or result.install_error
+        if result.skipped or not (result.downloaded or result.freed >= NIGHTLY_WORTH or result.errors
+                                  or installing):
             return
         note = Notify.Notification.new("system-sweep", nightly.text(result), APP_ICON)
-        if result.downloaded and "actions" in (Notify.get_server_caps() or []):
+        actions = "actions" in (Notify.get_server_caps() or [])
+        if actions and result.downloaded and not result.installed:
             note.add_action("update", "Обновить…", lambda *_: self.run_update())
+        if actions and result.news:
+            note.add_action("news", "Новости Arch", lambda *_: self.open_news())
         try:
             note.show()
         except GLib.Error as exc:
             print(f"уведомление не показано: {exc.message}", file=sys.stderr)
         self.nightly_note = note  # иначе кнопка в уведомлении перестанет работать
+
+    def open_news(self):
+        try:
+            Gio.AppInfo.launch_default_for_uri(autoinstall.NEWS_PAGE, None)
+        except GLib.Error as exc:
+            print(f"новости не открылись: {exc.message}", file=sys.stderr)
 
     def check_health(self, notify=False):
         """Обновления, перезагрузка, службы. Идёт отдельно от проверки диска: нужна сеть."""

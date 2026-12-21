@@ -11,7 +11,7 @@ try:
 except (ImportError, ValueError):
     HAVE_DISPLAY = False
 
-from sweep import cleaner, health, history, model, nightly, schedule
+from sweep import autoinstall, cleaner, health, history, model, nightly, schedule
 
 from .test_model import FakeSystem
 
@@ -114,6 +114,26 @@ class Window(FakeSystem):
         self.assertEqual(self.nightly_notes(nightly.Night(time=100)), [])
         self.assertEqual(self.nightly_notes(nightly.Night(time=200, skipped="лимитный трафик")), [])
         self.assertEqual(self.nightly_notes(None), [])
+
+    def test_auto_install_result_is_announced(self):
+        shown = self.nightly_notes(nightly.Night(time=100, downloaded=3, installed=["a", "b", "c"],
+                                                 reboot=["linux"]))
+        self.assertEqual(len(shown), 1)
+        self.assertIn("поставлено обновлений: 3", shown[0].get_property("body"))
+        self.assertIn("Перезагрузитесь", shown[0].get_property("body"))
+
+    def test_auto_install_postponed_by_news_is_announced(self):
+        shown = self.nightly_notes(nightly.Night(time=100, downloaded=3,
+                                                 install_skipped="на archlinux.org новость: X",
+                                                 news=[["X", "https://archlinux.org/news/x/"]]))
+        self.assertEqual(len(shown), 1)
+        self.assertIn("--news-read", shown[0].get_property("body"))
+
+    def test_settings_show_auto_install_state(self):
+        self.dialog(Gtk.ResponseType.CANCEL)
+        self.app.auto_setting = lambda: autoinstall.Setting(enabled=True)
+        with mock.patch.object(tray, "nightly_timer_state", return_value="включено"):
+            self.app.show_settings()  # только показ, ничего не включает
 
     def test_settings_show_nightly_state(self):
         self.dialog(Gtk.ResponseType.CANCEL)

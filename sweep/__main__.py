@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from dataclasses import asdict
 from pathlib import Path
 
@@ -410,6 +411,69 @@ def nightly_cmd(args, run_night=None, places=None):
     return 1 if "download" in result.errors else 0
 
 
+def auto_cmd(args, places=None, get=None, timer=None, is_root=None):
+    """Включить, выключить, показать автоустановку; отметить новости Arch прочитанными."""
+    from . import autoinstall, nightly
+
+    places = places or nightly.Places()
+    get = get or autoinstall.fetch
+    setting = autoinstall.load_setting(places.auto)
+    root = (is_root or (lambda: os.geteuid() == 0))()
+    if args.on or args.off or args.news_read:
+        if not root:
+            flag = "--on" if args.on else "--off" if args.off else "--news-read"
+            print(f"Нужны права root: sudo system-sweep auto-install {flag}", file=sys.stderr)
+            return 1
+        try:
+            if args.on:
+                items = autoinstall.turn_on(setting, get)
+            elif args.news_read:
+                items = autoinstall.mark_read(setting, get)
+        except Exception as exc:  # noqa: BLE001  нет сети или кривой RSS
+            print(f"Не удалось прочитать новости Arch ({exc}). Ничего не изменено.", file=sys.stderr)
+            return 1
+        if args.off:
+            setting.enabled = False
+        autoinstall.save_setting(places.auto, setting)
+        if args.on:
+            print("Автоустановка включена: ночное обслуживание само поставит скачанные "
+                  "обновления pacman (pacman -Syu), если всё спокойно.")
+            if items:
+                print("Эти новости Arch теперь считаются прочитанными, загляните, если ещё не видели:")
+                for stamp, title, link in items[:3]:
+                    print(f"  {time.strftime('%Y-%m-%d', time.localtime(stamp))}  {title}  {link}")
+            state = (timer or nightly_timer)()
+            if state != "enabled":
+                print("Таймер ночного обслуживания выключен, без него ничего не поставится:\n"
+                      "  sudo systemctl enable --now system-sweep-nightly.timer")
+        elif args.off:
+            print("Автоустановка выключена: обновления снова только скачиваются, ставите вы "
+                  "кнопкой «Обновить…».")
+        else:
+            print("Новости Arch отмечены прочитанными." + (
+                "" if items else " Новых и не было.") + " Следующей ночью автоустановка продолжится.")
+            for _, title, link in items:
+                print(f"  {title}  {link}")
+        return 0
+    print(f"Автоустановка: {'включена' if setting.enabled else 'выключена'}")
+    if setting.enabled and setting.news_read:
+        print("Новости Arch прочитаны до " + time.strftime("%Y-%m-%d %H:%M", time.localtime(setting.news_read)))
+    last = nightly.load(places.result)
+    if last and (last.installed or last.install_skipped or last.install_error):
+        print(nightly.text(last))
+    if not setting.enabled:
+        print("Включить: sudo system-sweep auto-install --on")
+    return 0
+
+
+def nightly_timer():
+    try:
+        _, out, _ = run("systemctl", "is-enabled", "system-sweep-nightly.timer", timeout=10)
+    except Exception:  # noqa: BLE001
+        return ""
+    return out.strip()
+
+
 def tune_cmd(args):
     from . import tune
 
@@ -470,8 +534,16 @@ def parser():
     upd = commands.add_parser("health", help="обновления, нужна ли перезагрузка, упавшие службы")
     upd.add_argument("--json", dest="as_json", action="store_true", help="вывод в JSON")
     night = commands.add_parser("nightly", help="ночное обслуживание от root: зеркала, "
-                                "скачать обновления, кэш пакетов и журнал (ничего не ставит)")
+                                "скачать обновления (и поставить, если включена автоустановка), "
+                                "кэш пакетов и журнал")
     night.add_argument("--status", action="store_true", help="показать итог последнего запуска")
+    auto = commands.add_parser("auto-install", help="автоустановка обновлений pacman ночью "
+                               "(выключена; без ключей показывает состояние)")
+    which = auto.add_mutually_exclusive_group()
+    which.add_argument("--on", action="store_true", help="включить (нужен root)")
+    which.add_argument("--off", action="store_true", help="выключить (нужен root)")
+    which.add_argument("--news-read", action="store_true",
+                       help="новости Arch прочитаны, можно ставить дальше (нужен root)")
     commands.add_parser("tune-pacman", help="быстрая загрузка pacman: ParallelDownloads и "
                         "DisableDownloadTimeout (покажет и спросит)")
     auto = commands.add_parser("autostart", help="запуск трея при входе в систему")
@@ -493,6 +565,8 @@ def main():
         return nightly_cmd(args)
     if args.command == "tune-pacman":
         return tune_cmd(args)
+    if args.command == "auto-install":
+        return auto_cmd(args)
     if args.command == "clean":
         return clean(args, Paths(home=Path.home()))
     if args.command == "organize":

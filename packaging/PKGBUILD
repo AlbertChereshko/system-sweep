@@ -1,7 +1,7 @@
 # Maintainer: Albert Chereshko
 # Сборка из папки проекта (без AUR):  cd packaging && makepkg -f
 pkgname=system-sweep
-pkgver=0.9.0
+pkgver=1.1.0
 pkgrel=1
 pkgdesc='Tray app that checks the system daily and suggests what can be cleaned up'
 arch=('any')
@@ -11,7 +11,9 @@ depends=('python' 'python-gobject' 'glib2' 'gtk3' 'hicolor-icon-theme' 'libappin
 optdepends=('yay: cleaning the yay cache and counting AUR updates'
             'flatpak: counting and optional daily auto-update of flatpak apps'
             'reflector: weekly choice of fast nearby mirrors in the nightly service'
-            'fakeroot: downloading updates ahead in the nightly service (checkupdates -d)')
+            'fakeroot: downloading updates ahead in the nightly service (checkupdates -d)'
+            'snapper: snapshot before the optional nightly auto-install'
+            'timeshift: snapshot before the optional nightly auto-install')
 
 # namcap E «File referenced in startdir» ожидаем: пакет собирается из папки проекта, не из source=().
 _root="$(realpath "$startdir/..")"
