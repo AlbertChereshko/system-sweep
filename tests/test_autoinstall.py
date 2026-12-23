@@ -112,15 +112,49 @@ class Install(unittest.TestCase):
         self.assertIn("новости Arch", result.skipped)
         self.assertEqual(pacman.calls, [])
 
-    def test_question_in_dry_run_stops_install(self):
-        for question in (":: Replace foo with extra/bar? [Y/n]",
-                         ":: a and b are in conflict. Remove b? [y/N]",
-                         ":: There are 2 providers available for java-runtime:",
+    def test_conflict_and_ignored_stop_install(self):
+        for question in (":: a and b are in conflict. Remove b? [y/N]",
+                         ":: foo is in IgnorePkg/IgnoreGroup. Install anyway? [Y/n]",
                          "error: failed to prepare transaction (could not satisfy dependencies)"):
             result, pacman = go(pacman=Pacman(dry=(0, ":: Starting full system upgrade...\n"
                                                       + question + "\n" + TARGETS, "")))
-            self.assertIn("pacman спросил бы", result.skipped, question)
+            self.assertIn("нужно ваше решение", result.skipped, question)
             self.assertEqual(pacman.installed(), [], question)
+
+    def test_ordinary_questions_get_default_answer(self):
+        for question in (":: Replace foo with extra/bar? [Y/n]",
+                         ":: There are 2 providers available for java-runtime:"):
+            result, pacman = go(pacman=Pacman(dry=(0, question + "\n" + TARGETS, "")))
+            self.assertEqual(result.skipped, "", question)
+            self.assertEqual(result.answered, [question.lstrip(": ")])
+            self.assertEqual(len(pacman.installed()), 1, question)
+
+    def test_button_allows_battery_unless_low(self):
+        pacman = Pacman()
+        setting = autoinstall.Setting(enabled=False, news_read=OLD_TIME)
+
+        def usage(path):
+            return Usage(0, 0, 50 * GB)
+
+        result = autoinstall.install(setting, pacman, get=lambda: rss(OLD), battery=lambda: True,
+                                     usage=usage, snapshots=lambda have: "none", button=True,
+                                     level=lambda: 80)
+        self.assertEqual(len(result.installed), 4)  # выключенная ночная автоустановка не мешает
+        pacman = Pacman()
+        result = autoinstall.install(setting, pacman, get=lambda: rss(OLD), battery=lambda: True,
+                                     usage=usage, snapshots=lambda have: "none", button=True,
+                                     level=lambda: 12)
+        self.assertIn("заряд 12%", result.skipped)
+        self.assertEqual(pacman.calls, [])
+
+    def test_button_still_stops_on_news(self):
+        setting = autoinstall.Setting(news_read=OLD_TIME)
+        pacman = Pacman()
+        result = autoinstall.install(setting, pacman, get=lambda: rss(NEW, OLD), battery=lambda: False,
+                                     usage=lambda path: Usage(0, 0, 50 * GB), button=True,
+                                     level=lambda: None)
+        self.assertIn("новость", result.skipped)
+        self.assertEqual(pacman.calls, [])
 
     def test_dry_run_failure_stops_install(self):
         result, pacman = go(pacman=Pacman(dry=(1, "", "что-то не так\n")))

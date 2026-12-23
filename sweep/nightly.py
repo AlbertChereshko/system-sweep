@@ -75,6 +75,7 @@ class Night:
     reboot: list = field(default_factory=list)      # обновилось то, после чего стоит перезагрузиться
     pacnew: list = field(default_factory=list)      # новые файлы настроек .pacnew
     snapshot: str = ""
+    answered: list = field(default_factory=list)    # вопросы pacman с ответом по умолчанию
 
     @property
     def ok(self):
@@ -194,6 +195,7 @@ def auto_install(result, places, runner=run, install=autoinstall.install):
     result.reboot = done.reboot
     result.pacnew = done.pacnew
     result.snapshot = done.snapshot
+    result.answered = done.answered
 
 
 def night(places=None, runner=run, have=shutil.which, clock=None, install=autoinstall.install):
@@ -291,6 +293,8 @@ def install_text(result):
         if result.news:
             lines.append("Прочитайте новость на archlinux.org/news, затем: "
                          "sudo system-sweep auto-install --news-read")
+    if result.installed and result.answered:
+        lines.append("pacman спросил, ответ по умолчанию: " + "; ".join(result.answered))
     if result.reboot:
         lines.append("Перезагрузитесь, когда удобно: обновились " + ", ".join(result.reboot))
     if result.pacnew:

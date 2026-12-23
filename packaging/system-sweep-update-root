@@ -1,0 +1,12 @@
+#!/usr/bin/python3 -I
+"""Кнопка «Обновить систему», часть от root. Запускается только через pkexec.
+
+Аргументы командной строки не читаются: что делать, задано в sweep/update_root.py.
+"""
+import sys
+
+sys.path.insert(0, "/usr/lib/system-sweep")
+
+from sweep.update_root import main  # noqa: E402
+
+raise SystemExit(main())

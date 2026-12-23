@@ -6,8 +6,8 @@
 1. включено командой `sudo system-sweep auto-install --on`;
 2. ноутбук от сети (не от батареи) и места хватает (/ и отдельный /boot);
 3. на archlinux.org нет новостей новее прочитанных (новость бывает о ручных шагах);
-4. пробный прогон на своей копии базы показал, что pacman ни о чём не спросит:
-   замена пакета, конфликт, выбор из нескольких, ошибка зависимостей. Тогда остановка;
+4. пробный прогон на своей копии базы не нашёл конфликта пакетов, IgnorePkg и ошибки
+   зависимостей. Обычные вопросы (замена пакета, ключ, выбор) получают ответ по умолчанию;
 5. если есть snapper или timeshift, сначала снимок (не получился: не ставим).
 
 Не трогает AUR (чужой PKGBUILD собирается без вашего взгляда), не перезагружает,
@@ -72,6 +72,7 @@ class Install:
     reboot: list = field(default_factory=list)      # что обновилось из требующего перезагрузки
     pacnew: list = field(default_factory=list)      # новые файлы настроек рядом со старыми
     snapshot: str = ""     # snapper / timeshift / hook / none
+    answered: list = field(default_factory=list)    # вопросы pacman, на которые ушёл ответ по умолчанию
 
 
 def load_setting(path):
@@ -117,6 +118,22 @@ def unread(items, setting):
     return [item for item in items if item[0] > setting.news_read]
 
 
+LOW_BATTERY = 30  # процентов: ниже кнопка не начинает обновление от батареи
+
+
+def battery_level(supply=Path("/sys/class/power_supply")):
+    """Заряд батареи в процентах, если ноутбук от батареи; None от сети или без батареи."""
+    if not on_battery(supply):
+        return None
+    for entry in sorted(supply.iterdir()):
+        try:
+            if (entry / "type").read_text().strip() == "Battery":
+                return int((entry / "capacity").read_text().strip())
+        except (OSError, ValueError):
+            continue
+    return None
+
+
 def on_battery(supply=Path("/sys/class/power_supply")):
     """Есть батарея и нет включённой сети. Нет батареи (или не прочитать): считаем, что от сети."""
     mains, battery = False, False
@@ -148,11 +165,22 @@ def human(size):
         else f"{size / 1024**2:.0f} МБ"
 
 
+def stop_question(text):
+    """Вопрос, на который ответ по умолчанию не годится: остановиться и сказать человеку.
+
+    Конфликт («удалить X ради Y? [y/N]»): по умолчанию «нет», pacman всё равно бросит обновление.
+    IgnorePkg («ставить всё равно? [Y/n]»): пакет вы сами держите старым, «да» было бы против вас.
+    Остальное (замена пакета, ключ, выбор из нескольких с вариантом 1) отвечается по умолчанию.
+    """
+    low = text.lower()
+    return "conflict" in low or "ignorepkg" in low or "ignoregroup" in low or "anyway" in low
+
+
 def preflight(runner, local=PACMAN_LOCAL):
     """Пробный прогон на своей копии базы (как checkupdates): система не трогается.
 
-    Возвращает (имена пакетов, причина отказа). Причина не пустая: pacman спросил бы
-    о замене, конфликте или выборе, или не смог разрешить зависимости.
+    Возвращает (имена пакетов, причина отказа, вопросы с ответом по умолчанию). Причина не
+    пустая: конфликт пакетов, IgnorePkg, ошибка зависимостей или сбой самого прогона.
     """
     tmp = Path(tempfile.mkdtemp(prefix="system-sweep-db-"))
     try:
@@ -160,28 +188,29 @@ def preflight(runner, local=PACMAN_LOCAL):
         base = ("--dbpath", str(tmp), "--logfile", "/dev/null", "--noconfirm")
         code, out, err = runner("pacman", "-Sy", *base, timeout=TIMEOUT_SYNC)
         if code != 0:
-            return [], "не обновилась копия базы: " + last_line(err or out, code)
+            return [], "не обновилась копия базы: " + last_line(err or out, code), []
         code, out, err = runner("pacman", "-Sup", *base, "--print-format", "%n %v",
                                 timeout=TIMEOUT_SYNC)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    names, asks = [], []
+    names, stops, answered = [], [], []
     for line in (out + "\n" + err).splitlines():
         text = line.strip()
         if not text:
             continue
         if text.startswith("::"):
             if not text.startswith(CALM):
-                asks.append(text.lstrip(": "))
+                question = text.lstrip(": ")
+                (stops if stop_question(question) else answered).append(question)
         elif text.startswith("error:"):
-            asks.append(text)
+            stops.append(text)
         elif TARGET.match(text):
             names.append(TARGET.match(text)[1])
-    if asks:
-        return names, "pacman спросил бы: " + asks[0]
+    if stops:
+        return names, "нужно ваше решение: " + stops[0], answered
     if code != 0:
-        return names, "пробный прогон не прошёл: " + last_line(err or out, code)
-    return names, ""
+        return names, "пробный прогон не прошёл: " + last_line(err or out, code), answered
+    return names, "", answered
 
 
 def last_line(text, code):
@@ -227,15 +256,25 @@ def pacnew_files(text):
 
 
 def install(setting, runner, get=fetch, have=shutil.which, battery=on_battery, usage=shutil.disk_usage,
-            is_mount=os.path.ismount, snapshots=snapshot_tool):
-    """Один ночной заход. Не бросает: всё, что пошло не так, в skipped или error."""
+            is_mount=os.path.ismount, snapshots=snapshot_tool, button=False, level=battery_level):
+    """Один заход. Не бросает: всё, что пошло не так, в skipped или error.
+
+    Ночью (button=False) нужна включённая автоустановка и сеть, проверки всегда.
+    По кнопке «Обновить систему» (button=True) пользователь рядом: от батареи можно, если
+    заряд не ниже LOW_BATTERY. Остальные проверки одни и те же.
+    """
     result = Install()
-    if not setting.enabled:
+    if not button and not setting.enabled:
         result.skipped = "выключена"
         return result
-    if battery():
+    if not button and battery():
         result.skipped = "ноутбук от батареи"
         return result
+    if button:
+        charge = level()
+        if charge is not None and charge < LOW_BATTERY:
+            result.skipped = f"заряд {charge}%, подключите зарядку"
+            return result
     root_free = free_space("/", usage)
     if root_free < MIN_FREE_ROOT:
         result.skipped = f"мало места на диске: свободно {human(root_free)}, нужно {human(MIN_FREE_ROOT)}"
@@ -250,7 +289,7 @@ def install(setting, runner, get=fetch, have=shutil.which, battery=on_battery, u
         result.skipped = "на archlinux.org новость: " + fresh[0][1]
         return result
     try:
-        names, refuse = preflight(runner)
+        names, refuse, result.answered = preflight(runner)
     except (OSError, subprocess.SubprocessError) as exc:
         names, refuse = [], f"пробный прогон не запустился: {exc}"
     if refuse:

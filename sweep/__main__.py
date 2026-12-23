@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
 from dataclasses import asdict
@@ -466,6 +467,67 @@ def auto_cmd(args, places=None, get=None, timer=None, is_root=None):
     return 0
 
 
+def one_click_cmd(args, rule=None, mark=None, is_root=None, user=None):
+    """Кнопка «Обновить систему» без пароля: правило polkit только для одного пользователя."""
+    from . import update
+
+    rule, mark = rule or update.RULE, mark or update.MARK
+    root = (is_root or (lambda: os.geteuid() == 0))()
+    if args.on or args.off:
+        if not root:
+            print(f"Нужны права root: sudo system-sweep one-click {'--on' if args.on else '--off'}",
+                  file=sys.stderr)
+            return 1
+        if args.off:
+            update.disable(rule, mark)
+            print("Готово: кнопка «Обновить систему» снова спрашивает пароль.")
+            return 0
+        name = user if user is not None else os.environ.get("SUDO_USER", "")
+        try:
+            update.enable(name, rule, mark)
+        except ValueError:
+            print("Запустите через sudo от своего пользователя: sudo system-sweep one-click --on",
+                  file=sys.stderr)
+            return 1
+        print(f"Готово: кнопка «Обновить систему» больше не спрашивает пароль у {name}.\n"
+              f"Правило: {rule} (разрешает только {update.ROOT_TOOL}).")
+        return 0
+    who = update.enabled_for(mark)
+    print(f"Кнопка «Обновить систему»: {'без пароля для ' + who if who else 'спрашивает пароль'}")
+    if not who:
+        print("Без пароля: sudo system-sweep one-click --on")
+    return 0
+
+
+def update_cmd(args, root_run=None, flatpak=None, aur=None, call=None):
+    """То же, что кнопка «Обновить систему», в консоли; AUR сразу здесь же через yay."""
+    from . import update
+
+    if not update.available():
+        print(f"Нет {update.ROOT_TOOL}: команда работает из установленного пакета. "
+              "Обновить по-старому: " + "; ".join(health_steps()), file=sys.stderr)
+        return 1
+
+    def show(event):
+        if event.get("text"):
+            print(("! " if event["event"] in ("stop", "error") else "") + event["text"], flush=True)
+
+    summary = (root_run or update.root_run)(show)
+    flatpak_error = (flatpak or update.user_flatpak)()
+    pending = (aur or update.aur_pending)()
+    print("\n" + update.text(summary, flatpak_error))
+    if pending:
+        print(f"\nAUR: обновлений {pending}. {update.AUR}")
+        (call or subprocess.call)(update.AUR, shell=True)
+    return 1 if summary.get("error") or summary.get("skipped") else 0
+
+
+def health_steps():
+    from . import health
+
+    return health.update_steps()
+
+
 def nightly_timer():
     try:
         _, out, _ = run("systemctl", "is-enabled", "system-sweep-nightly.timer", timeout=10)
@@ -544,6 +606,13 @@ def parser():
     which.add_argument("--off", action="store_true", help="выключить (нужен root)")
     which.add_argument("--news-read", action="store_true",
                        help="новости Arch прочитаны, можно ставить дальше (нужен root)")
+    commands.add_parser("update", help="обновить систему одной командой: pacman, сироты, "
+                              "flatpak, кэш (прошлая версия остаётся), потом AUR")
+    one = commands.add_parser("one-click", help="кнопка «Обновить систему» без пароля "
+                              "(без ключей показывает состояние)")
+    side = one.add_mutually_exclusive_group()
+    side.add_argument("--on", action="store_true", help="не спрашивать пароль (нужен sudo)")
+    side.add_argument("--off", action="store_true", help="снова спрашивать пароль (нужен sudo)")
     commands.add_parser("tune-pacman", help="быстрая загрузка pacman: ParallelDownloads и "
                         "DisableDownloadTimeout (покажет и спросит)")
     auto = commands.add_parser("autostart", help="запуск трея при входе в систему")
@@ -567,6 +636,10 @@ def main():
         return tune_cmd(args)
     if args.command == "auto-install":
         return auto_cmd(args)
+    if args.command == "one-click":
+        return one_click_cmd(args)
+    if args.command == "update":
+        return update_cmd(args)
     if args.command == "clean":
         return clean(args, Paths(home=Path.home()))
     if args.command == "organize":
