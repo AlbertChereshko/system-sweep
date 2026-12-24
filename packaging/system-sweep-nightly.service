@@ -1,5 +1,5 @@
 [Unit]
-Description=system-sweep: ночное обслуживание (зеркала, скачать обновления, кэш пакетов, журнал)
+Description=system-sweep: ночное обслуживание (зеркала, скачать и по желанию поставить обновления, кэш пакетов, журнал)
 Documentation=https://github.com/AlbertChereshko/system-sweep
 Wants=network-online.target
 After=network-online.target
@@ -13,7 +13,8 @@ ExecStart=/usr/bin/system-sweep nightly
 # Не скачалось (нет сети, зеркало молчит): ещё раз через 15 минут.
 Restart=on-failure
 RestartSec=15min
-TimeoutStartSec=1h
+# Скачивание и автоустановка (если включена) вместе могут идти долго.
+TimeoutStartSec=2h
 Nice=19
 IOSchedulingClass=idle
 PrivateTmp=true

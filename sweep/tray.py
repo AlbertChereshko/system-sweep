@@ -17,7 +17,7 @@ gi.require_version("Notify", "0.7")
 gi.require_version("Pango", "1.0")
 from gi.repository import AppIndicator3, Gio, GLib, GObject, Gtk, Notify, Pango
 
-from . import done, health, history, nightly, organizer, review, schedule, todo
+from . import autoinstall, done, health, history, nightly, organizer, review, schedule, todo, update
 from .cleaner import (
     ROOT_ACTIONS,
     Busy,
@@ -783,8 +783,14 @@ class Window(Gtk.ApplicationWindow):
         # Обновления и здоровье системы: только показ, обновление идёт в терминале.
         updates = Gtk.Box(spacing=8)
         self.health_label = label("Проверяю обновления…", hexpand=True, selectable=True)
-        self.update_button = Gtk.Button(label="Обновить…",
-                                 tooltip_text="Откроет терминал с yay и flatpak; на вопросы отвечаете вы")
+        if update.available():
+            self.update_button = Gtk.Button(
+                label="Обновить систему",
+                tooltip_text="pacman, ненужные пакеты, flatpak и кэш (прошлая версия остаётся) "
+                             "без вопросов; при конфликте или новости Arch остановится и скажет")
+        else:
+            self.update_button = Gtk.Button(label="Обновить…",
+                                     tooltip_text="Откроет терминал с yay и flatpak; на вопросы отвечаете вы")
         self.update_button.connect("clicked", lambda *_: app.run_update())
         updates.pack_start(self.health_label, True, True, 0)
         updates.pack_start(self.update_button, False, False, 0)
@@ -1058,6 +1064,11 @@ class App(Gtk.Application):
         self.health_job = health_job
         self.flatpak_job = health.flatpak_auto_update
         self.nightly_load = nightly.load
+        self.auto_setting = lambda: autoinstall.load_setting(nightly.Places().auto)
+        self.one_click = update.available()
+        self.update_root = update.root_run
+        self.update_user = lambda: (update.user_flatpak(), update.aur_pending())
+        self.update_note = None
         self.nightly_note = None
         self.snapshot = None
         self.health = None
@@ -1116,7 +1127,8 @@ class App(Gtk.Application):
         self.menu = Gtk.Menu()
         self.total_item = Gtk.MenuItem(label="Проверяю…", sensitive=False)
         self.health_item = Gtk.MenuItem(label="Проверяю обновления…", sensitive=False)
-        self.update_item = Gtk.MenuItem(label="Обновить систему…")
+        self.update_item = Gtk.MenuItem(label="Обновить систему" if update.available()
+                                        else "Обновить систему…")
         self.update_item.connect("activate", lambda *_: self.run_update())
         open_item = Gtk.MenuItem(label="Открыть")
         open_item.connect("activate", lambda *_: self.activate())
@@ -1192,17 +1204,40 @@ class App(Gtk.Application):
         night = label(f"Ночное обслуживание: {nightly_timer_state()}")
         night_note = label("Раз в сутки от root: быстрые зеркала рядом (раз в неделю), заранее "
                            "скачанные обновления pacman, кэш пакетов (2 версии) и журнал до 200 МБ. "
-                           "Ничего не ставит и не удаляет пакеты. Включить в терминале:\n"
+                           "Пакеты не ставит, если не включена автоустановка. Включить в терминале:\n"
                            "sudo systemctl enable --now system-sweep-nightly.timer\n"
                            "Быстрая загрузка pacman: sudo system-sweep tune-pacman",
                            max_width_chars=48, selectable=True)
         night_note.get_style_context().add_class("dim-label")
         night_note.set_margin_start(24)
+        enabled = self.auto_setting().enabled
+        auto = label(f"Автоустановка обновлений: {'включена' if enabled else 'выключена'}")
+        auto_note = label("Ночью ставит скачанные обновления pacman целиком (pacman -Syu), только от "
+                          "сети, при свободном месте и без новых новостей Arch; если pacman о чём-то "
+                          "спросил бы, останавливается и пишет в уведомлении. AUR не трогает, "
+                          "не перезагружает. "
+                          + ("Выключить: sudo system-sweep auto-install --off" if enabled
+                             else "Включить: sudo system-sweep auto-install --on"),
+                          max_width_chars=48, selectable=True)
+        auto_note.get_style_context().add_class("dim-label")
+        auto_note.set_margin_start(24)
+        who = update.enabled_for()
+        click = label("Кнопка «Обновить систему»: " + ("без пароля" if who else "спрашивает пароль"))
+        click_note = label("Одно нажатие: pacman, ненужные пакеты, flatpak, кэш (прошлая версия каждого "
+                           "пакета и ядра остаётся для отката), обычные вопросы pacman получают ответ по "
+                           "умолчанию. Конфликт пакетов или новость Arch останавливают. AUR потом в "
+                           "терминале, yay спросит пароль один раз. "
+                           + ("Снова с паролем: sudo system-sweep one-click --off" if who
+                              else "Без пароля: sudo system-sweep one-click --on"),
+                           max_width_chars=48, selectable=True)
+        click_note.get_style_context().add_class("dim-label")
+        click_note.set_margin_start(24)
         box = dialog.get_content_area()
         box.set_spacing(8)
         for child in (row, note, Gtk.Separator(), order_row, Gtk.Separator(),
                       quiet, quiet_row, quiet_note, Gtk.Separator(), flatpak, flatpak_note,
-                      Gtk.Separator(), night, night_note):
+                      Gtk.Separator(), night, night_note, auto, auto_note,
+                      click, click_note):
             child.set_margin_start(12)
             child.set_margin_end(12)
             box.pack_start(child, False, False, 0)
@@ -1278,16 +1313,27 @@ class App(Gtk.Application):
             return
         schedule.save(self.paths, nightly_seen=result.time)
         # Пропуск из-за лимитного трафика и пустая ночь не стоят уведомления.
-        if result.skipped or not (result.downloaded or result.freed >= NIGHTLY_WORTH or result.errors):
+        installing = result.installed or result.install_skipped or result.install_error
+        if result.skipped or not (result.downloaded or result.freed >= NIGHTLY_WORTH or result.errors
+                                  or installing):
             return
         note = Notify.Notification.new("system-sweep", nightly.text(result), APP_ICON)
-        if result.downloaded and "actions" in (Notify.get_server_caps() or []):
+        actions = "actions" in (Notify.get_server_caps() or [])
+        if actions and result.downloaded and not result.installed:
             note.add_action("update", "Обновить…", lambda *_: self.run_update())
+        if actions and result.news:
+            note.add_action("news", "Новости Arch", lambda *_: self.open_news())
         try:
             note.show()
         except GLib.Error as exc:
             print(f"уведомление не показано: {exc.message}", file=sys.stderr)
         self.nightly_note = note  # иначе кнопка в уведомлении перестанет работать
+
+    def open_news(self):
+        try:
+            Gio.AppInfo.launch_default_for_uri(autoinstall.NEWS_PAGE, None)
+        except GLib.Error as exc:
+            print(f"новости не открылись: {exc.message}", file=sys.stderr)
 
     def check_health(self, notify=False):
         """Обновления, перезагрузка, службы. Идёт отдельно от проверки диска: нужна сеть."""
@@ -1335,13 +1381,65 @@ class App(Gtk.Application):
         self.check_health(notify=True)  # новые цифры; flatpak второй раз не тронет: отметка на сутки
 
     def run_update(self):
-        """Терминал с yay и flatpak. Сами мы ничего не обновляем: вопросы видит пользователь."""
+        """Установлен пакетом: обновление одной кнопкой. Иначе терминал с yay и flatpak."""
+        if self.one_click:
+            return self.update_system()
         command = health.terminal_command()
         if command is None:
             return self.window.message(
                 "Терминал не найден",
                 "Выполните в терминале по очереди:\n" + "\n".join(health.update_steps()),
                 Gtk.MessageType.INFO)
+        try:
+            Gio.Subprocess.new(command, Gio.SubprocessFlags.NONE)
+        except GLib.Error as exc:
+            self.window.message("Не удалось открыть терминал", exc.message, Gtk.MessageType.ERROR)
+
+    def update_system(self):
+        """Кнопка «Обновить систему»: root-часть через pkexec, потом flatpak пользователя и AUR."""
+        if self.window.busy:
+            return
+        self.window.set_busy("Обновляю систему…")
+
+        def progress(event):
+            if event.get("text"):
+                GLib.idle_add(self.window.show_status, event["text"])
+
+        def job():
+            summary = self.update_root(progress)
+            flatpak_error, aur = self.update_user()
+            return summary, flatpak_error, aur
+
+        work(job, self.system_updated)
+
+    def system_updated(self, outcome, error):
+        self.window.set_busy()
+        if error:
+            summary, flatpak_error, aur = {"error": printable(error)}, "", 0
+        else:
+            summary, flatpak_error, aur = outcome
+        message = update.text(summary, flatpak_error, aur)
+        health.log_event(self.paths, event="system_update", installed=len(summary.get("installed") or []),
+                         stopped=summary.get("skipped", ""), error=summary.get("error", ""), aur=aur)
+        self.window.show_status(message.splitlines()[0])
+        note = Notify.Notification.new("system-sweep", message, APP_ICON)
+        if "actions" in (Notify.get_server_caps() or []):
+            if aur:
+                note.add_action("aur", "AUR в терминале", lambda *_: self.run_aur())
+            if summary.get("news"):
+                note.add_action("news", "Новости Arch", lambda *_: self.open_news())
+        try:
+            note.show()
+        except GLib.Error as exc:
+            print(f"уведомление не показано: {exc.message}", file=sys.stderr)
+        self.update_note = note  # иначе кнопки в уведомлении перестанут работать
+        self.check_health()
+
+    def run_aur(self):
+        command = update.aur_terminal()
+        if command is None:
+            return self.window.message("Терминал не найден", "Выполните в терминале:\n" + update.AUR,
+                                       Gtk.MessageType.INFO)
         try:
             Gio.Subprocess.new(command, Gio.SubprocessFlags.NONE)
         except GLib.Error as exc:

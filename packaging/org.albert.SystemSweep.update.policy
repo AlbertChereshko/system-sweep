@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>system-sweep</vendor>
+  <vendor_url>https://github.com/AlbertChereshko/system-sweep</vendor_url>
+  <action id="org.albert.systemsweep.update">
+    <description>Update the system with System Sweep</description>
+    <description xml:lang="ru">Обновить систему через System Sweep</description>
+    <message>Authentication is required to update the system</message>
+    <message xml:lang="ru">Для обновления системы нужен пароль</message>
+    <icon_name>system-sweep</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <!-- Без пароля только по правилу, которое ставит сам пользователь (команда one-click с ключом on) -->
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/system-sweep/update-root</annotate>
+  </action>
+</policyconfig>

@@ -1,14 +1,16 @@
-"""Ночное обслуживание от root: только то, что ничего не ломает и не ставит.
+"""Ночное обслуживание от root.
 
 Запускается системным таймером (system-sweep-nightly.timer) раз в сутки:
 1. раз в неделю выбирает быстрые https-зеркала рядом (reflector), старый список сохраняет;
 2. заранее скачивает обновления pacman в кэш (`checkupdates -d`: своя копия базы,
    система не обновляется и частичного обновления не бывает);
-3. чистит кэш пакетов (оставляет 2 версии, у удалённых пакетов ни одной) и журнал до 200 МБ.
+3. если включена автоустановка (`sudo system-sweep auto-install --on`, по умолчанию выключена),
+   ставит их полным `pacman -Syu` с проверками из sweep/autoinstall.py;
+4. чистит кэш пакетов (оставляет 2 версии, у удалённых пакетов ни одной) и журнал до 200 МБ.
 
-Ничего не устанавливает и не удаляет пакеты: установка, AUR и сироты остаются на кнопке
-«Обновить…». Итог пишется в /var/lib/system-sweep/nightly.json, трей показывает его уведомлением.
-Без GTK; все команды идут через runner, чтобы их можно было подменить в тестах.
+AUR и сироты остаются на кнопке «Обновить…». Итог пишется в /var/lib/system-sweep/nightly.json,
+трей показывает его уведомлением. Без GTK; все команды идут через runner, чтобы их можно
+было подменить в тестах.
 """
 
 import json
@@ -19,6 +21,8 @@ import subprocess
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+
+from . import autoinstall
 
 # Хорватия и ближайшие соседи с хорошими зеркалами.
 COUNTRIES = "Croatia,Slovenia,Austria,Hungary,Germany"
@@ -47,6 +51,10 @@ class Places:
         return self.state / "nightly.jsonl"
 
     @property
+    def auto(self):
+        return self.state / "auto-install.json"
+
+    @property
     def backup(self):
         return self.mirrorlist.with_name(self.mirrorlist.name + ".system-sweep.bak")
 
@@ -59,6 +67,15 @@ class Night:
     downloaded: int = 0        # сколько обновлений лежит в кэше и ждёт установки
     freed: int = 0             # байт освобождено (кэш пакетов, журнал)
     errors: dict = field(default_factory=dict)
+    # Автоустановка (пусто, если выключена или ставить было нечего).
+    installed: list = field(default_factory=list)   # поставленные пакеты
+    install_skipped: str = ""  # почему сегодня не ставили
+    install_error: str = ""    # pacman упал
+    news: list = field(default_factory=list)        # непрочитанные новости Arch: [заголовок, ссылка]
+    reboot: list = field(default_factory=list)      # обновилось то, после чего стоит перезагрузиться
+    pacnew: list = field(default_factory=list)      # новые файлы настроек .pacnew
+    snapshot: str = ""
+    answered: list = field(default_factory=list)    # вопросы pacman с ответом по умолчанию
 
     @property
     def ok(self):
@@ -165,7 +182,23 @@ def vacuum_journal(runner=run):
     return size_of(freed[1]) if freed else 0
 
 
-def night(places=None, runner=run, have=shutil.which, clock=None):
+def auto_install(result, places, runner=run, install=autoinstall.install):
+    """Ставит скачанное, если пользователь включил автоустановку. Итог в полях result."""
+    setting = autoinstall.load_setting(places.auto)
+    if not setting.enabled or not result.downloaded or "download" in result.errors:
+        return
+    done = install(setting, runner)
+    result.installed = done.installed
+    result.install_skipped = done.skipped
+    result.install_error = done.error
+    result.news = done.news
+    result.reboot = done.reboot
+    result.pacnew = done.pacnew
+    result.snapshot = done.snapshot
+    result.answered = done.answered
+
+
+def night(places=None, runner=run, have=shutil.which, clock=None, install=autoinstall.install):
     """Один проход. Сбой одного шага не останавливает остальные и попадает в errors."""
     places = places or Places()
     result = Night(time=clock if clock is not None else time.time())
@@ -180,16 +213,19 @@ def night(places=None, runner=run, have=shutil.which, clock=None):
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         result.mirrors = "kept"
         result.errors["mirrors"] = str(exc)
-    for key, step in (("download", download), ("cache", clean_cache), ("journal", vacuum_journal)):
+    try:
+        result.downloaded = download(runner)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        result.errors["download"] = str(exc)
+    try:
+        auto_install(result, places, runner, install)
+    except Exception as exc:  # noqa: BLE001  автоустановка не должна сорвать чистку
+        result.install_error = f"{type(exc).__name__}: {exc}"
+    for key, step in (("cache", clean_cache), ("journal", vacuum_journal)):
         try:
-            value = step(runner)
+            result.freed += step(runner)
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             result.errors[key] = str(exc)
-            continue
-        if key == "download":
-            result.downloaded = value
-        else:
-            result.freed += value
     return result
 
 
@@ -228,7 +264,9 @@ def text(result):
     if result.skipped:
         return f"Ночное обслуживание пропущено: {result.skipped}"
     parts = []
-    if result.downloaded:
+    if result.installed:
+        parts.append(f"поставлено обновлений: {len(result.installed)}")
+    elif result.downloaded:
         parts.append(f"скачано обновлений: {result.downloaded}, поставить можно кнопкой «Обновить…»")
     else:
         parts.append("новых обновлений нет")
@@ -241,4 +279,24 @@ def text(result):
         names = {"mirrors": "зеркала", "download": "скачивание", "cache": "кэш пакетов",
                  "journal": "журнал"}
         line += ". Не получилось: " + ", ".join(names.get(k, k) for k in result.errors)
-    return line
+    return line + install_text(result)
+
+
+def install_text(result):
+    """Хвост про автоустановку: что не поставилось и что сделать руками."""
+    lines = []
+    if result.install_error:
+        lines.append(f"Автоустановка не прошла: {result.install_error}. Посмотрите в терминале "
+                     "(кнопка «Обновить…»)")
+    elif result.install_skipped:
+        lines.append(f"Автоустановка отложена: {result.install_skipped}")
+        if result.news:
+            lines.append("Прочитайте новость на archlinux.org/news, затем: "
+                         "sudo system-sweep auto-install --news-read")
+    if result.installed and result.answered:
+        lines.append("pacman спросил, ответ по умолчанию: " + "; ".join(result.answered))
+    if result.reboot:
+        lines.append("Перезагрузитесь, когда удобно: обновились " + ", ".join(result.reboot))
+    if result.pacnew:
+        lines.append("Новые файлы настроек, сравните сами: " + ", ".join(result.pacnew))
+    return "".join("\n" + line for line in lines)

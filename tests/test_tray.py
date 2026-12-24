@@ -11,7 +11,7 @@ try:
 except (ImportError, ValueError):
     HAVE_DISPLAY = False
 
-from sweep import cleaner, health, history, model, nightly, schedule
+from sweep import autoinstall, cleaner, health, history, model, nightly, schedule
 
 from .test_model import FakeSystem
 
@@ -114,6 +114,51 @@ class Window(FakeSystem):
         self.assertEqual(self.nightly_notes(nightly.Night(time=100)), [])
         self.assertEqual(self.nightly_notes(nightly.Night(time=200, skipped="лимитный трафик")), [])
         self.assertEqual(self.nightly_notes(None), [])
+
+    def one_click(self, summary, aur=0):
+        shown, ran = [], []
+        self.app.one_click = True
+        self.addCleanup(setattr, self.app, "one_click", False)
+        self.app.update_root = lambda progress: ran.append("root") or progress({"text": "шаг"}) or summary
+        self.app.update_user = lambda: ("", aur)
+        with mock.patch.object(tray.Notify.Notification, "show", lambda note: shown.append(note)), \
+                mock.patch.object(tray.Gio.Subprocess, "new") as spawn:
+            self.window.update_button.clicked()
+            spawn.assert_not_called()  # терминала нет: всё в фоне
+        self.assertFalse(self.window.busy)
+        return ran, shown
+
+    def test_one_click_update_runs_and_reports(self):
+        ran, shown = self.one_click({"installed": ["linux"], "reboot": ["linux"], "errors": {}}, aur=2)
+        self.assertEqual(ran, ["root"])
+        body = shown[0].get_property("body")
+        self.assertTrue(body.startswith("Система обновлена: пакетов 1"))
+        self.assertIn("AUR: обновлений 2", body)
+
+    def test_one_click_stop_is_reported(self):
+        _, shown = self.one_click({"skipped": "нужно ваше решение: конфликт", "installed": []})
+        self.assertIn("Обновление остановлено", shown[0].get_property("body"))
+        self.assertIn("Обновление остановлено", self.window.status.get_text())
+
+    def test_auto_install_result_is_announced(self):
+        shown = self.nightly_notes(nightly.Night(time=100, downloaded=3, installed=["a", "b", "c"],
+                                                 reboot=["linux"]))
+        self.assertEqual(len(shown), 1)
+        self.assertIn("поставлено обновлений: 3", shown[0].get_property("body"))
+        self.assertIn("Перезагрузитесь", shown[0].get_property("body"))
+
+    def test_auto_install_postponed_by_news_is_announced(self):
+        shown = self.nightly_notes(nightly.Night(time=100, downloaded=3,
+                                                 install_skipped="на archlinux.org новость: X",
+                                                 news=[["X", "https://archlinux.org/news/x/"]]))
+        self.assertEqual(len(shown), 1)
+        self.assertIn("--news-read", shown[0].get_property("body"))
+
+    def test_settings_show_auto_install_state(self):
+        self.dialog(Gtk.ResponseType.CANCEL)
+        self.app.auto_setting = lambda: autoinstall.Setting(enabled=True)
+        with mock.patch.object(tray, "nightly_timer_state", return_value="включено"):
+            self.app.show_settings()  # только показ, ничего не включает
 
     def test_settings_show_nightly_state(self):
         self.dialog(Gtk.ResponseType.CANCEL)
