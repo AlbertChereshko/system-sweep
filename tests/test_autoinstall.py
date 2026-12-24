@@ -43,7 +43,11 @@ class Pacman:
         assert cmd[0] == "pacman"
         if cmd[1] != "-Syu":
             assert "--dbpath" in cmd, "пробный прогон только на своей копии базы"
-            assert Path(cmd[cmd.index("--dbpath") + 1], "local").is_symlink()
+            db = Path(cmd[cmd.index("--dbpath") + 1])
+            assert (db / "local").is_symlink()
+            # Пользователь alpm (DownloadUser pacman 7) должен пройти в папку и в sync.
+            assert db.stat().st_mode & 0o777 == 0o755, oct(db.stat().st_mode)
+            assert (db / "sync").stat().st_mode & 0o777 == 0o755
         return self.answers[cmd[1]]
 
     def installed(self):

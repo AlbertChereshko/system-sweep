@@ -184,6 +184,12 @@ def preflight(runner, local=PACMAN_LOCAL):
     """
     tmp = Path(tempfile.mkdtemp(prefix="system-sweep-db-"))
     try:
+        # pacman 7 качает базы не от root, а от пользователя alpm (DownloadUser в pacman.conf).
+        # mkdtemp создаёт папку 0700, alpm в неё не попадает, и -Sy падает с
+        # «failed to retrieve some files». Открываем папку и sync на чтение и проход.
+        tmp.chmod(0o755)
+        (tmp / "sync").mkdir(mode=0o755)
+        (tmp / "sync").chmod(0o755)
         (tmp / "local").symlink_to(local)
         base = ("--dbpath", str(tmp), "--logfile", "/dev/null", "--noconfirm")
         code, out, err = runner("pacman", "-Sy", *base, timeout=TIMEOUT_SYNC)
