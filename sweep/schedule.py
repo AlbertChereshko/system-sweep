@@ -172,6 +172,17 @@ def flatpak_auto_due(paths, clock=None):
     return age is None or age >= FLATPAK_EVERY
 
 
+def look_enabled(paths):
+    """Беречь вид папок GNOME: выключено, пока пользователь не поставит галочку."""
+    return load(paths).get("look_keep") is True
+
+
+def set_look(paths, enabled):
+    """При включении старый снимок забывается: запоминается вид, который есть сейчас."""
+    if bool(enabled) != look_enabled(paths):
+        save(paths, look_keep=bool(enabled), look=None)
+
+
 def packaged(project=PROJECT):
     """Установлено пакетом: рядом с кодом нет папки data/icons, команда system-sweep есть в системе."""
     return not (Path(project) / "data/icons").is_dir()
