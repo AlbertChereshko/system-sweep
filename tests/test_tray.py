@@ -66,6 +66,8 @@ class Window(FakeSystem):
         self.addCleanup(patch.stop)
         self.notes = []
         self.app.paths, self.app.notify = self.paths, self.notes.append
+        self.app.news_tool = False  # на ноутбуке с пакетом она есть: тесты не зависят от этого
+        self.app.read_news = forbidden
         self.app.scan_job = lambda paths: model.take(paths, self.runner, list)
         self.health_notes = []
         self.app.health_job = lambda: health.Health(pacman=3)
@@ -182,6 +184,50 @@ class Window(FakeSystem):
                                                  news=[["X", "https://archlinux.org/news/x/"]]))
         self.assertEqual(len(shown), 1)
         self.assertIn("--news-read", shown[0].get_property("body"))
+
+    def news_night(self):
+        self.app.news_tool = True
+        with mock.patch.object(tray.Notify, "get_server_caps", return_value=["actions"]), \
+                mock.patch.object(tray.Notify.Notification, "add_action",
+                                  lambda note, key, title, callback: self.actions.update({key: callback})):
+            return self.nightly_notes(nightly.Night(time=100, downloaded=3, installed=[],
+                                                    install_skipped="на archlinux.org новость: X",
+                                                    news=[["X", "https://archlinux.org/news/x/"]]))
+
+    def press(self, key):
+        shown = []
+        with mock.patch.object(tray.Notify, "get_server_caps", return_value=["actions"]), \
+                mock.patch.object(tray.Notify.Notification, "add_action",
+                                  lambda note, name, title, callback: self.actions.update({name: callback})), \
+                mock.patch.object(tray.Notify.Notification, "show", lambda note: shown.append(note)), \
+                mock.patch.object(tray.Gio.AppInfo, "launch_default_for_uri"):
+            self.actions.pop(key)()
+        return [note.get_property("body") for note in shown]
+
+    def test_news_button_marks_and_offers_update(self):
+        self.actions = {}
+        shown = self.news_night()
+        self.assertIn("«Прочитано»", shown[0].get_property("body"))
+        self.assertNotIn("sudo", shown[0].get_property("body"))
+        self.app.one_click = True
+        self.addCleanup(setattr, self.app, "one_click", False)
+        self.app.read_news = lambda: {"marked": [["X", "u"]], "error": ""}
+        self.assertIn("Отмечено прочитанным: X", self.press("read")[0])
+        self.assertIn("update", self.actions)
+
+    def test_news_page_brings_the_button_back(self):
+        self.actions = {}
+        self.news_night()
+        self.actions.pop("read")
+        self.assertIn("Прочитали новость?", self.press("news")[0])
+        self.assertIn("read", self.actions)
+
+    def test_news_button_error_can_be_retried(self):
+        self.actions = {}
+        self.news_night()
+        self.app.read_news = lambda: {"marked": [], "error": "запрос пароля отменён"}
+        self.assertIn("не отмечены: запрос пароля отменён", self.press("read")[0])
+        self.assertIn("read", self.actions)
 
     def test_settings_show_auto_install_state(self):
         self.dialog(Gtk.ResponseType.CANCEL)

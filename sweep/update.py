@@ -151,7 +151,7 @@ def aur_terminal(have=shutil.which):
     return None
 
 
-def text(summary, flatpak_error="", aur=0):
+def text(summary, flatpak_error="", aur=0, button=False):
     """Итог для уведомления и консоли: первая строка главное, дальше что сделать."""
     lines = []
     installed = summary.get("installed") or []
@@ -160,7 +160,8 @@ def text(summary, flatpak_error="", aur=0):
     elif summary.get("skipped"):
         lines.append(f"Обновление остановлено: {summary['skipped']}")
         if summary.get("news"):
-            lines.append("Прочитайте новость (кнопка «Новости Arch»), затем: "
+            lines.append("Прочитайте новость (кнопка «Новости Arch»), затем нажмите «Прочитано»" if button
+                         else "Прочитайте новость (кнопка «Новости Arch»), затем: "
                          "sudo system-sweep auto-install --news-read и снова «Обновить систему»")
     elif installed:
         lines.append(f"Система обновлена: пакетов {len(installed)}")

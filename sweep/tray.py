@@ -1315,6 +1315,10 @@ class App(Gtk.Application):
         self.auto_setting = lambda: autoinstall.load_setting(nightly.Places().auto)
         self.one_click = update.available()
         self.update_root = update.root_run
+        self.news_tool = update.NEWS_TOOL.exists()  # без пакета кнопки «Прочитано» нет
+        self.read_news = update.news_run
+        self.news_busy = False
+        self.news_note = None
         self.update_user = lambda: (update.user_flatpak(), update.aur_pending())
         self.update_note = None
         self.nightly_note = None
@@ -1602,23 +1606,63 @@ class App(Gtk.Application):
         if result.skipped or not (result.downloaded or result.freed >= NIGHTLY_WORTH or result.errors
                                   or installing):
             return
-        note = Notify.Notification.new("system-sweep", nightly.text(result), APP_ICON)
         actions = "actions" in (Notify.get_server_caps() or [])
+        button = actions and self.news_tool and bool(result.news)
+        note = Notify.Notification.new("system-sweep", nightly.text(result, button), APP_ICON)
         if actions and result.downloaded and not result.installed:
             note.add_action("update", "Обновить…", lambda *_: self.run_update())
         if actions and result.news:
-            note.add_action("news", "Новости Arch", lambda *_: self.open_news())
+            self.add_news_actions(note, button)
         try:
             note.show()
         except GLib.Error as exc:
             print(f"уведомление не показано: {exc.message}", file=sys.stderr)
         self.nightly_note = note  # иначе кнопка в уведомлении перестанет работать
 
-    def open_news(self):
+    def add_news_actions(self, note, button):
+        note.add_action("news", "Новости Arch", lambda *_: self.open_news(button))
+        if button:
+            note.add_action("read", "Прочитано", lambda *_: self.mark_news())
+
+    def open_news(self, offer=False):
         try:
             Gio.AppInfo.launch_default_for_uri(autoinstall.NEWS_PAGE, None)
         except GLib.Error as exc:
             print(f"новости не открылись: {exc.message}", file=sys.stderr)
+        if offer:  # GNOME закрыл уведомление после нажатия: кнопку даём ещё раз
+            self.news_message("Прочитали новость? Нажмите «Прочитано», и обновление сможет продолжиться.",
+                              "read", "Прочитано", self.mark_news)
+
+    def news_message(self, text, action="", title="", callback=None):
+        note = Notify.Notification.new("system-sweep", text, APP_ICON)
+        if action and "actions" in (Notify.get_server_caps() or []):
+            note.add_action(action, title, lambda *_: callback())
+        try:
+            note.show()
+        except GLib.Error as exc:
+            print(f"уведомление не показано: {exc.message}", file=sys.stderr)
+        self.news_note = note  # иначе кнопка перестанет работать
+
+    def mark_news(self):
+        """«Прочитано»: root-часть через pkexec, пароль спросит polkit."""
+        if self.news_busy:
+            return
+        self.news_busy = True
+        work(self.read_news, self.news_marked)
+
+    def news_marked(self, outcome, error):
+        self.news_busy = False
+        if error:
+            outcome = {"marked": [], "error": printable(error)}
+        if outcome["error"]:
+            self.news_message(f"Новости не отмечены: {outcome['error']}", "read", "Прочитано", self.mark_news)
+            return
+        titles = "; ".join(printable(title) for title, _ in outcome["marked"])
+        text = f"Отмечено прочитанным: {titles}" if titles else "Эти новости уже отмечены прочитанными."
+        if self.one_click:
+            self.news_message(text, "update", "Обновить систему", self.update_system)
+        else:
+            self.news_message(text)
 
     def check_look(self):
         """Вид папок GNOME: по галочке возвращает то, что сбило обновление расширения."""
@@ -1728,16 +1772,18 @@ class App(Gtk.Application):
             summary, flatpak_error, aur = {"error": printable(error)}, "", 0
         else:
             summary, flatpak_error, aur = outcome
-        message = update.text(summary, flatpak_error, aur)
+        actions = "actions" in (Notify.get_server_caps() or [])
+        button = actions and self.news_tool and bool(summary.get("news"))
+        message = update.text(summary, flatpak_error, aur, button)
         health.log_event(self.paths, event="system_update", installed=len(summary.get("installed") or []),
                          stopped=summary.get("skipped", ""), error=summary.get("error", ""), aur=aur)
         self.window.show_status(message.splitlines()[0])
         note = Notify.Notification.new("system-sweep", message, APP_ICON)
-        if "actions" in (Notify.get_server_caps() or []):
+        if actions:
             if aur:
                 note.add_action("aur", "AUR в терминале", lambda *_: self.run_aur())
             if summary.get("news"):
-                note.add_action("news", "Новости Arch", lambda *_: self.open_news())
+                self.add_news_actions(note, button)
         try:
             note.show()
         except GLib.Error as exc:
