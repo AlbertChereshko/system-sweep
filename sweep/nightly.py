@@ -259,7 +259,7 @@ def human(size):
     return ""
 
 
-def text(result):
+def text(result, button=False):
     """Одна-две строки для уведомления и консоли."""
     if result.skipped:
         return f"Ночное обслуживание пропущено: {result.skipped}"
@@ -279,10 +279,10 @@ def text(result):
         names = {"mirrors": "зеркала", "download": "скачивание", "cache": "кэш пакетов",
                  "journal": "журнал"}
         line += ". Не получилось: " + ", ".join(names.get(k, k) for k in result.errors)
-    return line + install_text(result)
+    return line + install_text(result, button)
 
 
-def install_text(result):
+def install_text(result, button=False):
     """Хвост про автоустановку: что не поставилось и что сделать руками."""
     lines = []
     if result.install_error:
@@ -291,7 +291,8 @@ def install_text(result):
     elif result.install_skipped:
         lines.append(f"Автоустановка отложена: {result.install_skipped}")
         if result.news:
-            lines.append("Прочитайте новость на archlinux.org/news, затем: "
+            lines.append("Прочитайте новость (кнопка «Новости Arch»), затем нажмите «Прочитано»" if button
+                         else "Прочитайте новость на archlinux.org/news, затем: "
                          "sudo system-sweep auto-install --news-read")
     if result.installed and result.answered:
         lines.append("pacman спросил, ответ по умолчанию: " + "; ".join(result.answered))

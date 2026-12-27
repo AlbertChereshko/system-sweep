@@ -11,7 +11,18 @@ try:
 except (ImportError, ValueError):
     HAVE_DISPLAY = False
 
-from sweep import autoinstall, cleaner, health, history, model, nightly, schedule
+from sweep import (
+    act,
+    autoinstall,
+    cleaner,
+    health,
+    history,
+    look,
+    model,
+    nightly,
+    phone,
+    schedule,
+)
 
 from .test_model import FakeSystem
 
@@ -55,6 +66,8 @@ class Window(FakeSystem):
         self.addCleanup(patch.stop)
         self.notes = []
         self.app.paths, self.app.notify = self.paths, self.notes.append
+        self.app.news_tool = False  # на ноутбуке с пакетом она есть: тесты не зависят от этого
+        self.app.read_news = forbidden
         self.app.scan_job = lambda paths: model.take(paths, self.runner, list)
         self.health_notes = []
         self.app.health_job = lambda: health.Health(pacman=3)
@@ -96,6 +109,24 @@ class Window(FakeSystem):
             self.app.health_ready(health.Health(flatpak=1), None, True)
             self.app.health_ready(health.Health(flatpak=1), None, True)
         self.assertEqual(updated, [1])
+
+    def test_look_checked_only_when_enabled_and_announced(self):
+        calls, notes = [], []
+        found = look.Result(restored=["style-dialogs"])
+        self.app.look_job = lambda ext, saved: calls.append(saved) or (found, {"mark": ["81"]})
+        with mock.patch.object(look, "folder", return_value="ext"), \
+                mock.patch.object(self.app, "send_note", notes.append):
+            self.app.check_look()
+            self.assertEqual(calls, [])  # галочки нет
+            schedule.set_look(self.paths, True)
+            self.app.check_look()
+        self.assertEqual((calls, len(notes)), ([None], 1))
+        self.assertEqual(schedule.load(self.paths)["look"], {"mark": ["81"]})
+
+    def test_look_error_keeps_snapshot(self):
+        schedule.save(self.paths, look_keep=True, look={"mark": ["80"]})
+        self.app.look_checked(None, look.LookError("нет"))
+        self.assertEqual(schedule.load(self.paths)["look"], {"mark": ["80"]})
 
     def nightly_notes(self, result):
         shown = []
@@ -153,6 +184,50 @@ class Window(FakeSystem):
                                                  news=[["X", "https://archlinux.org/news/x/"]]))
         self.assertEqual(len(shown), 1)
         self.assertIn("--news-read", shown[0].get_property("body"))
+
+    def news_night(self):
+        self.app.news_tool = True
+        with mock.patch.object(tray.Notify, "get_server_caps", return_value=["actions"]), \
+                mock.patch.object(tray.Notify.Notification, "add_action",
+                                  lambda note, key, title, callback: self.actions.update({key: callback})):
+            return self.nightly_notes(nightly.Night(time=100, downloaded=3, installed=[],
+                                                    install_skipped="на archlinux.org новость: X",
+                                                    news=[["X", "https://archlinux.org/news/x/"]]))
+
+    def press(self, key):
+        shown = []
+        with mock.patch.object(tray.Notify, "get_server_caps", return_value=["actions"]), \
+                mock.patch.object(tray.Notify.Notification, "add_action",
+                                  lambda note, name, title, callback: self.actions.update({name: callback})), \
+                mock.patch.object(tray.Notify.Notification, "show", lambda note: shown.append(note)), \
+                mock.patch.object(tray.Gio.AppInfo, "launch_default_for_uri"):
+            self.actions.pop(key)()
+        return [note.get_property("body") for note in shown]
+
+    def test_news_button_marks_and_offers_update(self):
+        self.actions = {}
+        shown = self.news_night()
+        self.assertIn("«Прочитано»", shown[0].get_property("body"))
+        self.assertNotIn("sudo", shown[0].get_property("body"))
+        self.app.one_click = True
+        self.addCleanup(setattr, self.app, "one_click", False)
+        self.app.read_news = lambda: {"marked": [["X", "u"]], "error": ""}
+        self.assertIn("Отмечено прочитанным: X", self.press("read")[0])
+        self.assertIn("update", self.actions)
+
+    def test_news_page_brings_the_button_back(self):
+        self.actions = {}
+        self.news_night()
+        self.actions.pop("read")
+        self.assertIn("Прочитали новость?", self.press("news")[0])
+        self.assertIn("read", self.actions)
+
+    def test_news_button_error_can_be_retried(self):
+        self.actions = {}
+        self.news_night()
+        self.app.read_news = lambda: {"marked": [], "error": "запрос пароля отменён"}
+        self.assertIn("не отмечены: запрос пароля отменён", self.press("read")[0])
+        self.assertIn("read", self.actions)
 
     def test_settings_show_auto_install_state(self):
         self.dialog(Gtk.ResponseType.CANCEL)
@@ -594,11 +669,64 @@ class Window(FakeSystem):
         self.rpage.scan()
         row = next(c for c in self.rpage.rows.get_children() if hasattr(c, "tip"))
         button = next(w for w in row.get_children()[0].get_children()
-                      if isinstance(w, Gtk.Button))
+                      if isinstance(w, Gtk.Button) and not isinstance(w, Gtk.CheckButton))
         with mock.patch.object(tray, "show_in_files") as show:
             button.clicked()
         show.assert_called_once_with(row.tip.path)
         self.assertTrue(row.tip.path.exists())
+
+    def tip_row(self, name):
+        return next(c for c in self.rpage.rows.get_children()
+                    if hasattr(c, "tip") and c.tip.path.name == name)
+
+    def test_review_checked_tips_move_trash_and_undo(self):
+        self.review_fixture()
+        self.rpage.scan()
+        self.assertFalse(self.rpage.tips_trash.get_sensitive())
+        self.assertFalse(self.rpage.tips_move.get_sensitive())
+        self.tip_row("setup.AppImage").check.set_active(True)
+        self.assertEqual(self.rpage.tips_trash.get_label(), "В корзину (1)…")
+        self.assertFalse(self.rpage.tips_move.get_sensitive())
+        self.dialog(Gtk.ResponseType.CANCEL)
+        self.rpage.ask_tips(act.TRASH)
+        self.assertTrue(self.installer.exists())
+        self.dialog(Gtk.ResponseType.ACCEPT)
+        with mock.patch.object(self.window, "message") as message, \
+                mock.patch.object(tray.organizer, "FRESH", -10**12):
+            self.rpage.ask_tips(act.TRASH)
+            self.assertFalse(self.installer.exists())
+            self.assertIn("В корзине: 1 файл", message.call_args.args[1])
+            self.assertEqual(self.rpage.chosen, {})  # после проверки ничего не отмечено
+            self.tip_row("clip.mp4").check.set_active(True)
+            self.rpage.ask_tips(act.MOVE)
+            self.assertTrue((self.paths.home / "Видео/clip.mp4").exists())
+            self.assertTrue(self.rpage.tips_undo.get_sensitive())
+            self.rpage.ask_undo_tips()
+            self.assertTrue(self.clip.exists())
+            self.rpage.ask_undo_tips()
+            self.assertTrue(self.installer.exists())
+
+    def test_review_project_file_cannot_be_checked(self):
+        self.review_fixture()
+        (self.paths.home / "Загрузки/.git").mkdir()
+        self.rpage.scan()
+        check = self.tip_row("setup.AppImage").check
+        self.assertFalse(check.get_sensitive())
+        self.assertIn("файл проекта", check.get_tooltip_text())
+
+    def test_phone_asks_and_answers_only_when_enabled(self):
+        calls, notes = [], []
+        self.app.phone_daily = lambda paths: calls.append("daily")
+        self.app.phone_collect = lambda paths: calls.append("collect") or ["В корзине: 1 файл."]
+        self.app.ask_phone()
+        self.app.phone_tick()
+        self.assertEqual(calls, [])
+        phone.turn_on(self.paths, "t")
+        phone.save(self.paths, asks=[{"kind": "trash", "reply": "r", "sent": tray.time.time()}])
+        with mock.patch.object(self.app, "send_note", lambda text, title="": notes.append(text)):
+            self.app.ask_phone()
+            self.assertTrue(self.app.phone_tick())
+        self.assertEqual((calls, notes), (["daily", "collect"], ["В корзине: 1 файл."]))
 
     def test_review_screens_section_and_list(self):
         self.review_fixture()
@@ -622,7 +750,8 @@ class Window(FakeSystem):
                                                    for t in rows])
         listing = self.rpage.shots.get_child().get_children()
         self.assertEqual([r.shot.path for r in listing], [copy, keep])  # копия свежее
-        button = next(w for w in listing[0].get_children() if isinstance(w, Gtk.Button))
+        button = next(w for w in listing[0].get_children()
+                      if isinstance(w, Gtk.Button) and not isinstance(w, Gtk.CheckButton))
         with mock.patch.object(tray, "show_in_files") as show:
             button.clicked()
         show.assert_called_once_with(copy)
@@ -647,9 +776,9 @@ class Window(FakeSystem):
         self.assertEqual(self.rpage.journal_add.get_label(), "Дописать новые (1)")
         self.assertTrue(self.rpage.journal_open.get_sensitive())
         listing = self.rpage.shots.get_child().get_children()
-        statuses = {r.shot.path.name: r.get_children()[2].get_text() for r in listing}
+        statuses = {r.shot.path.name: r.get_children()[3].get_text() for r in listing}
         self.assertEqual(statuses, {"новый.png": "—", "готов.png": "✓ готово"})
-        self.assertEqual(listing[1].get_children()[2].get_tooltip_text(),
+        self.assertEqual(listing[1].get_children()[3].get_tooltip_text(),
                          "Готово: кнопка в трее")
         self.rpage.journal_add.clicked()
         self.assertTrue(journal.read_text(encoding="utf-8").startswith(
@@ -691,7 +820,7 @@ class Window(FakeSystem):
         self.assertIn("Выполнено: кнопка в трее.", note.call_args[0][0])
         self.assertIn("Выполнено: кнопка в трее.", message.call_args[0][1])
         listing = self.rpage.shots.get_child().get_children()
-        self.assertEqual(listing[0].get_children()[2].get_text(), tray.SHOT_PARKED)
+        self.assertEqual(listing[0].get_children()[3].get_text(), tray.SHOT_PARKED)
         self.assertTrue(self.rpage.done_undo.get_sensitive())
         self.assertFalse(self.rpage.done_move.get_sensitive())
         with mock.patch.object(self.window, "message"):
@@ -723,6 +852,79 @@ class Window(FakeSystem):
         self.assertEqual([[s.path.name for s in n] for n in notes], [["готов.png"], ["готов.png"]])
         self.assertTrue(tray.done.notify_text(notes[1]).startswith(
             "Готово по 1 скриншоту: другая задача."))
+
+    def trash_fixture(self):
+        self.review_fixture()
+        doomed = self.paths.home / "Скриншоты/Можно удалить/старый.png"
+        doomed.parent.mkdir(parents=True, exist_ok=True)
+        doomed.write_bytes(b"d" * 40)
+        return doomed
+
+    def test_review_trash_asks_then_trashes_and_undo_returns(self):
+        doomed = self.trash_fixture()
+        self.rpage.scan()
+        line = self.rpage.trash_button.get_parent().get_children()[0]
+        self.assertEqual(line.get_text(), "В «Можно удалить»: 1 шт., 40 Б")
+        self.assertEqual(self.rpage.trash_button.get_label(), "В корзину (1)…")
+        self.assertFalse(self.rpage.trash_undo.get_sensitive())
+        self.dialog(Gtk.ResponseType.ACCEPT)
+        with mock.patch.object(self.window.order, "confirm", wraps=self.window.order.confirm) as ask, \
+                mock.patch.object(self.window, "message") as message, \
+                mock.patch.object(self.app, "send_note") as note:
+            self.rpage.trash_button.clicked()
+        title, text, details, button = ask.call_args[0]
+        self.assertEqual((title, button), ("Убрать в корзину?", "В корзину (1)"))
+        self.assertIn("На телефоне ничего не удалится.", text)
+        self.assertIn("старый.png", details)
+        self.assertFalse(doomed.exists())
+        trashed = self.paths.home / ".local/share/Trash/files/старый.png"
+        self.assertEqual(trashed.read_bytes(), b"d" * 40)
+        note.assert_called_once()
+        self.assertIn("В корзину убран 1 файл", message.call_args[0][1])
+        self.assertTrue(self.rpage.trash_undo.get_sensitive())
+        self.assertFalse(self.rpage.trash_button.get_sensitive())
+        with mock.patch.object(self.window, "message"):
+            self.rpage.trash_undo.clicked()
+        self.assertEqual(doomed.read_bytes(), b"d" * 40)
+        self.assertFalse(trashed.exists())
+
+    def test_review_trash_cancel_keeps_files(self):
+        doomed = self.trash_fixture()
+        self.rpage.scan()
+        self.dialog(Gtk.ResponseType.CANCEL)
+        with mock.patch.object(self.app, "send_note") as note:
+            self.rpage.trash_button.clicked()
+        self.assertTrue(doomed.exists())
+        note.assert_not_called()
+        self.assertTrue(self.rpage.trash_button.get_sensitive())
+
+    def test_review_trash_title_warns_about_phone(self):
+        doomed = self.trash_fixture()
+        (self.paths.home / "Скриншоты/.stfolder").mkdir()
+        self.rpage.scan()
+        line = self.rpage.trash_button.get_parent().get_children()[0]
+        self.assertIn("на телефоне тоже удалятся: 1", line.get_text())
+        self.dialog(Gtk.ResponseType.CANCEL)
+        with mock.patch.object(self.window.order, "confirm", return_value=False) as ask:
+            self.rpage.trash_button.clicked()
+        self.assertEqual(ask.call_args[0][0], "В корзину? 1 удалится и на телефоне")
+        self.assertIn("Syncthing удалит и на телефоне", ask.call_args[0][1])
+        self.assertTrue(doomed.exists())
+
+    def test_trash_reminder_once_a_week_and_never_deletes(self):
+        doomed = self.trash_fixture()
+        notes = []
+        with mock.patch.object(self.app, "notify_trash", notes.append), \
+                mock.patch.object(self.app, "notify_done"):
+            self.app.check_done()
+            self.app.check_done()
+        self.assertEqual([len(n.items) for n in notes], [1])
+        self.assertTrue(doomed.exists())
+        tray.schedule.save(self.paths, trash_reminded=0)
+        with mock.patch.object(self.app, "notify_trash", notes.append), \
+                mock.patch.object(self.app, "notify_done"):
+            self.app.check_done()
+        self.assertEqual(len(notes), 2)
 
     def test_review_tab_and_menu_item(self):
         self.window.notebook.set_current_page(0)

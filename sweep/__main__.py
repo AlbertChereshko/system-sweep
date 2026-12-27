@@ -12,7 +12,7 @@ from pathlib import Path
 from . import __version__, done, organizer, review, todo
 from .cleaner import CLEANABLE, LogError, build_plan, elevate, execute
 from .scanner import SAFE, VIEW, Paths, reclaimable, run, scan
-from .text import SHOWN, describe, human, printable
+from .text import SHOWN, describe, human, plural, printable
 
 
 def report(items):
@@ -274,6 +274,51 @@ def undo_done(home, batch):
     return 1 if skipped else 0
 
 
+def ask_trash_done(plan):
+    phone = len(plan.phone())
+    warn = (f" {phone} из них {plural(phone, 'удалится', 'удалятся', 'удалятся')} и на "
+            "телефоне (там корзины нет)." if phone else "")
+    try:
+        return input(f"Убрать {len(plan.items)} шт. из «{done.DONE_DIR}» в корзину ноутбука?"
+                     f"{warn} Вернуть можно: system-sweep todo --undo-trash. "
+                     "Напишите «да»: ") == "да"
+    except (EOFError, KeyboardInterrupt):
+        return False
+
+
+def trash_done(home, confirm):
+    """Файлы из «Можно удалить» в корзину, после списка и «да». Не навсегда."""
+    plan = done.build_trash(review.screens(home), home)
+    print(done.trash_text(plan, home) + "\n")
+    if not plan.items or not confirm(plan):
+        print("\nНичего не удалено.")
+        return 0
+    paths = Paths(home=home)
+    try:
+        batch, gone, failed = done.execute_trash(plan, paths)
+    except organizer.OrganizeError as exc:
+        print(printable(exc))
+        return 1
+    if gone:
+        print("\n" + done.trashed_text(gone)
+              + f" Из консоли: system-sweep todo --undo-trash {batch}")
+    for item, why in failed:
+        print(f"  ошибка: {printable(item.path)}: {why}")
+    return 1 if failed else 0
+
+
+def undo_trash(home, batch):
+    try:
+        back, skipped = done.undo_trash(Paths(home=home), batch or None)
+    except organizer.OrganizeError as exc:
+        print(printable(exc))
+        return 1
+    print(f"Возвращено из корзины в «{done.DONE_DIR}»: {len(back)}")
+    for path, why in skipped:
+        print(f"  пропущено: {printable(path)}: {why}")
+    return 1 if skipped else 0
+
+
 def rule_targets(args, home):
     """Куда писать правило: названные файлы или CLAUDE.md и AGENTS.md агентов, которые есть."""
     if args.add_rule:
@@ -288,14 +333,18 @@ def rule_targets(args, home):
     return found
 
 
-def todo_cmd(args, home, confirm=ask_rule, confirm_done=ask_done):
+def todo_cmd(args, home, confirm=ask_rule, confirm_done=ask_done, confirm_trash=ask_trash_done):
     """Журнал задач по скриншотам: показ, дописать новые, правило для агентов,
-    перенос готовых в «Можно удалить» и возврат."""
+    перенос готовых в «Можно удалить», удаление оттуда в корзину и возврат."""
     home = Path(home)
     if getattr(args, "move_done", False):
         return move_done(home, confirm_done)
     if getattr(args, "undo_done", None) is not None:
         return undo_done(home, args.undo_done)
+    if getattr(args, "trash_done", False):
+        return trash_done(home, confirm_trash)
+    if getattr(args, "undo_trash", None) is not None:
+        return undo_trash(home, args.undo_trash)
     path = review.journal_path(home)
     rule = todo.rule_text(path, home)
     if args.rule:
@@ -362,7 +411,11 @@ def todo_cmd(args, home, confirm=ask_rule, confirm_done=ask_done):
         print(f"\nНет в журнале: {missing}. Дописать их: system-sweep todo --add-new")
     if done.ready(found):
         print(f"\nПеренести готовые в «{done.DONE_DIR}»: system-sweep todo --move-done")
-    print("\nБез --move-done скриншоты не перемещаются и не удаляются.")
+    doomed = done.build_trash(found, home)
+    if doomed.items:
+        print(f"\nВ «{done.DONE_DIR}» файлов: {len(doomed.items)}, {human(doomed.size())}. "
+              "Убрать их в корзину: system-sweep todo --trash-done")
+    print("\nБез --move-done и --trash-done скриншоты не перемещаются и не удаляются.")
     return 0
 
 
@@ -536,6 +589,91 @@ def nightly_timer():
     return out.strip()
 
 
+def look_cmd(args, paths, runner=run):
+    """Вид папок GNOME (Blur my Shell): показ, включить или выключить защиту, проверить сейчас."""
+    from . import look, schedule
+
+    if args.off:
+        schedule.set_look(paths, False)
+        print("Вид папок больше не проверяется.")
+        return 0
+    ext = look.folder(paths.home)
+    if ext is None:
+        print("Расширение Blur my Shell не найдено.")
+        return 1
+    if args.check and not schedule.look_enabled(paths):
+        print("Защита вида выключена. Включить: system-sweep look --on")
+        return 1
+    try:
+        if args.on or args.check:
+            # --on всегда запоминает вид, который есть сейчас.
+            saved = None if args.on else schedule.load(paths).get("look")
+            result, snapshot = look.check(ext, saved, runner)
+            schedule.save(paths, look_keep=True, look=snapshot)
+            print(look.text(result) or ("Вид папок запомнен." if result.learned
+                                        else "Вид папок в порядке."))
+        else:
+            snapshot = look.read(ext, runner)
+            print("Защита вида папок: "
+                  + ("включена" if schedule.look_enabled(paths) else "выключена"))
+    except look.LookError as exc:
+        print(f"Не получилось: {printable(exc)}")
+        return 1
+    print(f"Blur my Shell, версия {printable(snapshot['mark'][0])}")
+    for key, value in snapshot["values"].items():
+        print(f"  {look.KEYS[key]}: {printable(value)}")
+    return 0
+
+
+def phone_cmd(args, paths, http=None, wait=60):
+    """Вопросы на телефон через ntfy: включить, проверить связь, спросить, прочитать ответ."""
+    from . import phone
+
+    http = http or phone.fetch
+    try:
+        if args.off:
+            phone.turn_off(paths)
+            print("Телефон отключён, старые кнопки больше не работают.")
+            return 0
+        if args.on:
+            topic, server = args.topic, args.server
+            if args.from_file:
+                topic, server = phone.read_topic(args.from_file)
+            cfg = phone.turn_on(paths, topic, server)
+            print("Вопросы на телефон включены.")
+            if not args.from_file and not args.topic:
+                print("В приложении ntfy на телефоне: «+», тема (никому её не показывайте):\n"
+                      f"  {cfg['topic']}\n  сервер: {cfg['server']}\n"
+                      f"  или ссылка: {phone.subscribe_link(cfg)}")
+            print("Проверить связь: system-sweep phone --test")
+            return 0
+        if not phone.enabled(paths):
+            print("Вопросы на телефон выключены. Включить: system-sweep phone --on")
+            return 1 if args.test or args.ask or args.check else 0
+        if args.test:
+            print("Отправлено. Нажмите «Проверить связь» в уведомлении на телефоне (жду минуту)…",
+                  flush=True)
+            good = phone.test(paths, http, wait)
+            print("Связь в обе стороны работает." if good
+                  else "Ответа нет: проверьте, что телефон подписан на эту тему и в сети.")
+            return 0 if good else 1
+        if args.ask:
+            sent = phone.ask_now(paths, http)
+            print(f"Вопросов отправлено: {sent}. Ответ прочитает трей или system-sweep phone --check"
+                  if sent else "Спрашивать не о чем.")
+            return 0
+        if args.check:
+            print("\n".join(phone.collect(paths, http)) or "Новых ответов нет.")
+            return 0
+        waiting = len(phone.live(phone.load(paths), time.time()))
+        print(f"Вопросы на телефон включены, сервер {phone.load(paths)['server']}. "
+              f"Ждут ответа: {waiting}")
+        return 0
+    except phone.PhoneError as exc:
+        print(f"Не получилось: {printable(exc)}")
+        return 1
+
+
 def tune_cmd(args):
     from . import tune
 
@@ -590,6 +728,11 @@ def parser():
                      "рядом с ними (покажет список и спросит «да», ничего не удаляет)")
     jot.add_argument("--undo-done", nargs="?", const="", metavar="ПАРТИЯ",
                      help="вернуть перенесённое в «Можно удалить» на место (без номера: последний перенос)")
+    jot.add_argument("--trash-done", action="store_true",
+                     help=f"убрать файлы из «{done.DONE_DIR}» в корзину ноутбука (покажет список, "
+                     "сколько удалится и на телефоне, и спросит «да»)")
+    jot.add_argument("--undo-trash", nargs="?", const="", metavar="ПАРТИЯ",
+                     help=f"вернуть удалённое из корзины в «{done.DONE_DIR}» (без номера: последнее)")
     jot.add_argument("--json", dest="as_json", action="store_true", help="вывод в JSON")
     tray = commands.add_parser("tray", help="значок в трее и окно со списком")
     tray.add_argument("--hidden", action="store_true", help="не показывать окно при запуске")
@@ -615,6 +758,24 @@ def parser():
     side.add_argument("--off", action="store_true", help="снова спрашивать пароль (нужен sudo)")
     commands.add_parser("tune-pacman", help="быстрая загрузка pacman: ParallelDownloads и "
                         "DisableDownloadTimeout (покажет и спросит)")
+    ring = commands.add_parser("phone", help="вопросы на телефон через ntfy: в корзину или "
+                               "разложить (без ключей показывает состояние)")
+    call = ring.add_mutually_exclusive_group()
+    call.add_argument("--on", action="store_true", help="включить")
+    call.add_argument("--off", action="store_true", help="выключить")
+    call.add_argument("--test", action="store_true", help="проверить связь, файлы не трогаются")
+    call.add_argument("--ask", action="store_true", help="спросить сейчас")
+    call.add_argument("--check", action="store_true", help="прочитать ответ и выполнить")
+    ring.add_argument("--topic", help="для --on: своя тема ntfy (без неё придумает случайную)")
+    ring.add_argument("--server", help="для --on: свой сервер ntfy")
+    ring.add_argument("--from", dest="from_file", metavar="ФАЙЛ",
+                      help="для --on: взять ntfy_topic и ntfy_server из JSON-файла")
+    view = commands.add_parser("look", help="вид папок приложений GNOME (Blur my Shell): "
+                               "вернуть, если его сбило обновление расширения")
+    choice = view.add_mutually_exclusive_group()
+    choice.add_argument("--on", action="store_true", help="запомнить нынешний вид и беречь его")
+    choice.add_argument("--off", action="store_true", help="больше не беречь")
+    choice.add_argument("--check", action="store_true", help="проверить и вернуть сейчас")
     auto = commands.add_parser("autostart", help="запуск трея при входе в систему")
     auto.add_argument("--remove", action="store_true", help="убрать из автозапуска")
     return top
@@ -632,6 +793,10 @@ def main():
         return health_cmd(args)
     if args.command == "nightly":
         return nightly_cmd(args)
+    if args.command == "phone":
+        return phone_cmd(args, Paths(home=Path.home()))
+    if args.command == "look":
+        return look_cmd(args, Paths(home=Path.home()))
     if args.command == "tune-pacman":
         return tune_cmd(args)
     if args.command == "auto-install":

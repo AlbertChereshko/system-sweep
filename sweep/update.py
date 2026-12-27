@@ -24,6 +24,8 @@ from .scanner import run
 
 ROOT_TOOL = Path("/usr/lib/system-sweep/update-root")
 ACTION = "org.albert.systemsweep.update"
+NEWS_TOOL = Path("/usr/lib/system-sweep/news-root")
+NEWS_ACTION = "org.albert.systemsweep.news"
 RULE = Path("/etc/polkit-1/rules.d/50-system-sweep-update.rules")
 # Папка правил polkit закрыта для чтения обычному пользователю, поэтому отметка лежит рядом.
 MARK = Path("/var/lib/system-sweep/one-click")
@@ -103,6 +105,21 @@ def root_run(on_event, popen=subprocess.Popen, tool=ROOT_TOOL):
     return summary
 
 
+def news_run(runner=run, tool=NEWS_TOOL):
+    """pkexec news-root: отметить показанные новости. {"marked": [...], "error": ""}."""
+    try:
+        code, out, err = runner("pkexec", str(tool), timeout=600)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"marked": [], "error": f"pkexec не запустился или не дождался пароля ({type(exc).__name__})"}
+    try:
+        data = json.loads(out.strip().splitlines()[-1])
+        return {"marked": list(data["marked"]), "error": str(data["error"])}
+    except (ValueError, KeyError, TypeError, IndexError):
+        reason = PKEXEC_CODES.get(code, f"pkexec вернул {code}")
+        lines = [line for line in err.splitlines() if line.strip()]
+        return {"marked": [], "error": f"{reason}. {lines[-1] if lines else ''}".strip()}
+
+
 def user_flatpak(runner=run, have=shutil.which):
     """flatpak пользователя: обновить и убрать неиспользуемое. Ошибку отдаёт строкой."""
     if not have("flatpak"):
@@ -137,7 +154,7 @@ def aur_terminal(have=shutil.which):
     return None
 
 
-def text(summary, flatpak_error="", aur=0):
+def text(summary, flatpak_error="", aur=0, button=False):
     """Итог для уведомления и консоли: первая строка главное, дальше что сделать."""
     lines = []
     installed = summary.get("installed") or []
@@ -146,7 +163,8 @@ def text(summary, flatpak_error="", aur=0):
     elif summary.get("skipped"):
         lines.append(f"Обновление остановлено: {summary['skipped']}")
         if summary.get("news"):
-            lines.append("Прочитайте новость (кнопка «Новости Arch»), затем: "
+            lines.append("Прочитайте новость (кнопка «Новости Arch»), затем нажмите «Прочитано»" if button
+                         else "Прочитайте новость (кнопка «Новости Arch»), затем: "
                          "sudo system-sweep auto-install --news-read и снова «Обновить систему»")
     elif installed:
         lines.append(f"Система обновлена: пакетов {len(installed)}")

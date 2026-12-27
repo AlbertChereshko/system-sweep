@@ -631,7 +631,8 @@ def describe_screens(review, home):
         lines.append("")
         lines += [shot_line(shot, home) for shot in review.screens.shots]
     lines += ["", "Только список: файлы не перемещаются и не удаляются. Перенести готовые в "
-              f"«{PARKED}»: system-sweep todo --move-done"]
+              f"«{PARKED}»: system-sweep todo --move-done; убрать оттуда в корзину: "
+              "system-sweep todo --trash-done"]
     return "\n".join(lines)
 
 
@@ -656,7 +657,8 @@ def describe(review, home, full=False, shown=10):
             lines.append(f"  … и ещё {len(tips) - shown} (все: --full)")
     for path, why in review.errors:
         lines.append(f"Не прочитано: {printable(short(path, home))}: {why}")
-    lines += ["", "Только совет: файлы не перемещаются и не удаляются."]
+    lines += ["", "Только совет: здесь файлы не перемещаются и не удаляются. Отметить и убрать: "
+              "вкладка «Разбор файлов» или вопрос на телефон (system-sweep phone)."]
     return "\n".join(lines)
 
 

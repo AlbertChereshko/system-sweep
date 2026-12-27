@@ -3,6 +3,7 @@ import os
 from argparse import Namespace
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from sweep import __main__ as cli
 from sweep import done, organizer, review
@@ -16,7 +17,7 @@ PHONE = "Документы/Pictures/Screenshots"
 
 def cmd(**kw):
     args = dict(add_new=False, rule=False, add_rule=None, as_json=False, move_done=False,
-                undo_done=None)
+                undo_done=None, trash_done=False, undo_trash=None)
     args.update(kw)
     return Namespace(**args)
 
@@ -47,8 +48,12 @@ class Fixture(Base):
     def run_cli(self, answer=True, **kw):
         out = io.StringIO()
         with redirect_stdout(out):
-            code = cli.todo_cmd(cmd(**kw), self.home, confirm_done=lambda moves: answer)
+            code = cli.todo_cmd(cmd(**kw), self.home, confirm_done=lambda moves: answer,
+                                confirm_trash=lambda plan: answer)
         return code, out.getvalue()
+
+    def trash_plan(self):
+        return done.build_trash(review.screens(self.home), self.home)
 
 
 class Plan(Fixture):
@@ -269,6 +274,211 @@ class Cli(Fixture):
         self.assertTrue(args.move_done)
         args = cli.parser().parse_args(["todo", "--undo-done"])
         self.assertEqual(args.undo_done, "")
+
+
+class TrashPlan(Fixture):
+    def test_only_regular_files_right_in_the_folder(self):
+        keep = self.make(f"{LAPTOP}/a.png")  # не в «Можно удалить»
+        doomed = self.make(f"{LAPTOP}/{done.DONE_DIR}/b.png", b"b" * 50)
+        self.make(f"{LAPTOP}/{done.DONE_DIR}/.nomedia")
+        self.make(f"{LAPTOP}/{done.DONE_DIR}/~syncthing~c.png.tmp")
+        self.make(f"{LAPTOP}/{done.DONE_DIR}/подпапка/d.png")
+        os.symlink(keep, self.home / LAPTOP / done.DONE_DIR / "ссылка.png")
+        plan = self.trash_plan()
+        self.assertEqual([i.path for i in plan.items], [doomed])
+        self.assertEqual((plan.size(), plan.phone(), plan.syncs), (50, [], []))
+        text = done.trash_text(plan, self.home)
+        self.assertIn("В корзину: 1 файл, 50", text)
+        self.assertIn("На телефоне ничего не удалится.", text)
+        self.assertIn("На телефоне ничего не удалится.", done.confirm_text(plan))
+
+    def test_empty(self):
+        self.make(f"{LAPTOP}/a.png")
+        plan = self.trash_plan()
+        self.assertEqual(plan.items, [])
+        self.assertIn("пусто", done.trash_text(plan, self.home))
+
+    def test_send_receive_phone_files_are_counted_and_explained(self):
+        self.phone()
+        self.config()
+        phone = self.make(f"{PHONE}/{done.DONE_DIR}/Screenshot_1.jpg", b"p" * 10)
+        self.make(f"{LAPTOP}/{done.DONE_DIR}/b.png", b"b" * 10)
+        plan = self.trash_plan()
+        self.assertEqual([i.path for i in plan.phone()], [phone])
+        self.assertEqual(len(plan.items), 2)
+        confirm = done.confirm_text(plan)
+        self.assertIn("2 файла (20 Б) из «Можно удалить» уйдут в корзину ноутбука", confirm)
+        self.assertIn("1 из них Syncthing удалит и на телефоне", confirm)
+        text = done.trash_text(plan, self.home)
+        self.assertIn("Из них удалятся и на телефоне: 1", text)
+        self.assertIn("Screenshot_1.jpg  10 Б  ⇄ и на телефоне", text)
+        self.assertIn("«Отправка и приём»: Syncthing удалит эти файлы и на телефоне", text)
+        self.assertIn("«Версионирование файлов»", text)
+        self.assertIn("system-sweep todo --undo-trash", text)
+
+    def test_send_only_and_unknown_mode_also_delete_on_phone(self):
+        self.phone()
+        self.make(f"{PHONE}/{done.DONE_DIR}/a.jpg")
+        self.assertEqual(len(self.trash_plan().phone()), 1)
+        self.assertIn("режим не прочитан", done.trash_text(self.trash_plan(), self.home))
+        self.config(kind="sendonly")
+        self.assertEqual(len(self.trash_plan().phone()), 1)
+
+    def test_receive_only_keeps_phone_files(self):
+        self.phone()
+        self.config(kind="receiveonly")
+        self.make(f"{PHONE}/{done.DONE_DIR}/a.jpg")
+        plan = self.trash_plan()
+        self.assertEqual(plan.phone(), [])
+        self.assertIn("на телефоне файлы останутся", done.trash_text(plan, self.home))
+        self.assertIn("На телефоне ничего не удалится.", done.confirm_text(plan))
+
+    def test_ignored_folder_is_laptop_only(self):
+        self.phone()
+        self.config()
+        (self.home / "Документы/Pictures/.stignore").write_text("Можно удалить\n",
+                                                                encoding="utf-8")
+        self.make(f"{PHONE}/{done.DONE_DIR}/a.jpg")
+        plan = self.trash_plan()
+        self.assertEqual(plan.phone(), [])
+        self.assertIn("удалятся только на ноутбуке", done.trash_text(plan, self.home))
+
+    def test_short_list(self):
+        for n in range(5):
+            self.make(f"{LAPTOP}/{done.DONE_DIR}/{n}.png")
+        text = done.trash_text(self.trash_plan(), self.home, full=False, shown=2)
+        self.assertIn("… и ещё 3", text)
+
+
+class TrashRun(Fixture):
+    def test_trash_and_undo_round_trip(self):
+        doomed = self.make(f"{LAPTOP}/{done.DONE_DIR}/b.png", b"b" * 50)
+        plan = self.trash_plan()
+        batch, gone, failed = done.execute_trash(plan, self.paths)
+        self.assertEqual(([i.path for i in gone], failed), ([doomed], []))
+        self.assertFalse(doomed.exists())
+        trash = self.home / ".local/share/Trash"
+        self.assertEqual((trash / "files/b.png").read_bytes(), b"b" * 50)
+        info = (trash / "info/b.png.trashinfo").read_text(encoding="utf-8")
+        self.assertIn("Path=", info)
+        self.assertIn("DeletionDate=", info)
+        self.assertEqual(done.trash_last_info(self.paths), (batch, 1))
+        self.assertIsNone(done.last_info(self.paths))  # «Вернуть» переноса это не видит
+        self.assertIsNone(organizer.last_batch(self.paths))
+        self.assertEqual(done.trashed_text(gone),
+                         "В корзину убран 1 файл из «Можно удалить», 50 Б. "
+                         "Вернуть: «Вернуть из корзины».")
+        back, skipped = done.undo_trash(self.paths)
+        self.assertEqual((back, skipped), ([doomed], []))
+        self.assertEqual(doomed.read_bytes(), b"b" * 50)
+        self.assertFalse((trash / "files/b.png").exists())
+        self.assertIsNone(done.trash_last_info(self.paths))
+
+    def test_phone_count_in_result(self):
+        self.phone()
+        self.config()
+        self.make(f"{PHONE}/{done.DONE_DIR}/a.jpg")
+        _batch, gone, _failed = done.execute_trash(self.trash_plan(), self.paths)
+        self.assertIn("На телефоне Syncthing тоже удалит: 1.", done.trashed_text(gone))
+
+    def test_file_changed_after_the_list_stays(self):
+        doomed = self.make(f"{LAPTOP}/{done.DONE_DIR}/b.png", b"b" * 50)
+        plan = self.trash_plan()
+        doomed.write_bytes(b"new" * 30)
+        _batch, gone, failed = done.execute_trash(plan, self.paths)
+        self.assertEqual(gone, [])
+        self.assertIn("изменился", failed[0][1])
+        self.assertEqual(doomed.read_bytes(), b"new" * 30)
+
+    def test_file_replaced_by_link_stays(self):
+        other = self.make("важное.txt", b"keep")
+        doomed = self.make(f"{LAPTOP}/{done.DONE_DIR}/b.png")
+        plan = self.trash_plan()
+        doomed.unlink()
+        os.symlink(other, doomed)
+        _batch, gone, failed = done.execute_trash(plan, self.paths)
+        self.assertEqual((gone, len(failed)), ([], 1))
+        self.assertEqual(other.read_bytes(), b"keep")
+
+    def test_parked_kind_only_inside_done_folder(self):
+        outside = self.make(f"{LAPTOP}/a.png")
+        item = organizer.Trash(done.TRASH_KIND, outside)
+        with self.assertRaises(OSError):
+            organizer.trash_one(self.paths, item)
+        self.assertTrue(outside.exists())
+
+    def test_same_name_twice_gets_its_own_trash_name(self):
+        a = self.make(f"{LAPTOP}/{done.DONE_DIR}/x.png", b"a")
+        self.phone()
+        b = self.make(f"{PHONE}/{done.DONE_DIR}/x.png", b"b")
+        _batch, gone, failed = done.execute_trash(self.trash_plan(), self.paths)
+        self.assertEqual((len(gone), failed), (2, []))
+        files = sorted(p.name for p in (self.home / ".local/share/Trash/files").iterdir())
+        self.assertEqual(files, ["x 2.png", "x.png"])
+        done.undo_trash(self.paths)
+        self.assertEqual((a.read_bytes(), b.read_bytes()), (b"a", b"b"))
+
+    def test_remind_due(self):
+        self.assertTrue(done.remind_due(None, 1000))
+        self.assertTrue(done.remind_due("плохо", 1000))
+        self.assertFalse(done.remind_due(1000, 1000 + done.REMIND_EVERY - 1))
+        self.assertTrue(done.remind_due(1000, 1000 + done.REMIND_EVERY))
+        self.assertTrue(done.remind_due(5000, 1000))  # время ушло назад
+        plan = done.TrashPlan([done.Doomed(Path("/x/a.png"), 10, (1, 10, 0), phone=True)])
+        self.assertEqual(done.remind_text(plan), "В «Можно удалить» 1 файл, 10 Б. 1 из них "
+                         "удалится и на телефоне. Удалить в корзину можно кнопкой во вкладке "
+                         "«Разбор файлов».")
+
+
+class TrashCli(Fixture):
+    def test_trash_done_asks_and_no_means_nothing(self):
+        doomed = self.make(f"{LAPTOP}/{done.DONE_DIR}/b.png")
+        code, out = self.run_cli(answer=False, trash_done=True)
+        self.assertEqual(code, 0)
+        self.assertIn("В корзину: 1 файл", out)
+        self.assertIn("Ничего не удалено.", out)
+        self.assertTrue(doomed.exists())
+
+    def test_trash_done_then_undo(self):
+        doomed = self.make(f"{LAPTOP}/{done.DONE_DIR}/b.png")
+        code, out = self.run_cli(trash_done=True)
+        self.assertEqual(code, 0)
+        self.assertIn("В корзину убран 1 файл", out)
+        self.assertIn("system-sweep todo --undo-trash", out)
+        self.assertFalse(doomed.exists())
+        code, out = self.run_cli(undo_trash="")
+        self.assertEqual((code, out.splitlines()[0]), (0, "Возвращено из корзины в «Можно удалить»: 1"))
+        self.assertTrue(doomed.exists())
+
+    def test_nothing_to_trash(self):
+        code, out = self.run_cli(trash_done=True)
+        self.assertEqual(code, 0)
+        self.assertIn("пусто", out)
+
+    def test_undo_trash_without_journal(self):
+        code, out = self.run_cli(undo_trash="")
+        self.assertEqual(code, 1)
+        self.assertIn("журнала нет", out)
+
+    def test_plain_todo_hints_at_trash(self):
+        self.make(f"{LAPTOP}/{done.DONE_DIR}/b.png")
+        _code, out = self.run_cli()
+        self.assertIn("system-sweep todo --trash-done", out)
+        self.assertIn("Без --move-done и --trash-done", out)
+        self.assertTrue((self.home / LAPTOP / done.DONE_DIR / "b.png").exists())
+
+    def test_ask_trash_done_needs_yes(self):
+        plan = done.TrashPlan([done.Doomed(Path("/x/a.png"), 1, (1, 1, 0), phone=True)])
+        for answer, expected in (("да", True), ("нет", False)):
+            with mock.patch("builtins.input", return_value=answer) as ask:
+                self.assertEqual(cli.ask_trash_done(plan), expected)
+            self.assertIn("1 из них удалится и на телефоне", ask.call_args[0][0])
+
+    def test_parser_knows_the_trash_options(self):
+        args = cli.parser().parse_args(["todo", "--trash-done"])
+        self.assertTrue(args.trash_done)
+        args = cli.parser().parse_args(["todo", "--undo-trash"])
+        self.assertEqual(args.undo_trash, "")
 
 
 if __name__ == "__main__":

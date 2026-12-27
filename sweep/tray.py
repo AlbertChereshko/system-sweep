@@ -17,7 +17,21 @@ gi.require_version("Notify", "0.7")
 gi.require_version("Pango", "1.0")
 from gi.repository import AppIndicator3, Gio, GLib, GObject, Gtk, Notify, Pango
 
-from . import autoinstall, done, health, history, nightly, organizer, review, schedule, todo, update
+from . import (
+    act,
+    autoinstall,
+    done,
+    health,
+    history,
+    look,
+    nightly,
+    organizer,
+    phone,
+    review,
+    schedule,
+    todo,
+    update,
+)
 from .cleaner import (
     ROOT_ACTIONS,
     Busy,
@@ -43,6 +57,8 @@ APP_ICON = "system-sweep"       # в окне и уведомлении
 # Рядом с кодом иконки лежат, пока приложение не установлено пакетом.
 ICON_DIR = Path(__file__).resolve().parent.parent / "data" / "icons"
 TICK = 3600  # как часто смотреть, не пора ли проверять
+PHONE_RETRY = 600
+PHONE_TICK = 20  # ждём ответа с телефона: в сеть ходим, только пока есть вопрос
 NIGHTLY_WORTH = 100 * 1024**2  # меньше освобождено ночью: не повод для уведомления
 NIGHTLY_TIMER = "system-sweep-nightly.timer"
 
@@ -423,12 +439,14 @@ def open_file(path):
 class ReviewPage(Gtk.Box):
     """Вкладка «Разбор файлов»: советы по Загрузкам, Видео и Изображениям и общий список
     скриншотов с телефона и ноутбука. Двигает только готовые скриншоты в «Можно удалить»,
-    по кнопке и после диалога со списком; ничего не удаляет."""
+    а оттуда в корзину (1.0), и отмеченные советы (1.3): по кнопкам и после диалога со
+    списком; сам ничего не удаляет."""
 
     def __init__(self, window):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
         self.win = window
         self.review = None
+        self.chosen = {}  # путь -> Tip, отмеченное галочками
         self.shots = None  # раскрывающийся общий список скриншотов
         self.looked = False
         self.scanning = False
@@ -442,13 +460,21 @@ class ReviewPage(Gtk.Box):
         scroll.add(self.rows)
         self.pack_start(scroll, True, True, 0)
         bottom = Gtk.Box(spacing=8)
-        note = label("Ничего не удаляется. Переносит только «Перенести готовые…» после «да».",
-                     hexpand=True)
-        note.get_style_context().add_class("dim-label")
         self.recheck = Gtk.Button(label="Проверить")
         self.recheck.connect("clicked", lambda *_: self.scan())
-        bottom.pack_start(note, True, True, 0)
-        bottom.pack_end(self.recheck, False, False, 0)
+        self.tips_trash = Gtk.Button(label="В корзину…", tooltip_text="Отмеченное: сначала "
+                                     "покажет список, вернуть можно")
+        self.tips_trash.connect("clicked", lambda *_: self.ask_tips(act.TRASH))
+        self.tips_move = Gtk.Button(label="Переместить…", tooltip_text="Отмеченное в «Можно "
+                                    "перенести»: сначала покажет список, вернуть можно")
+        self.tips_move.connect("clicked", lambda *_: self.ask_tips(act.MOVE))
+        self.tips_undo = Gtk.Button(label="Вернуть")
+        self.tips_undo.connect("clicked", lambda *_: self.ask_undo_tips())
+        bottom.pack_start(self.recheck, False, False, 0)
+        bottom.pack_end(self.tips_trash, False, False, 0)
+        bottom.pack_end(self.tips_move, False, False, 0)
+        bottom.pack_end(self.tips_undo, False, False, 0)
+        self.tip_buttons()
         self.pack_start(bottom, False, False, 0)
 
     def first_look(self):
@@ -459,6 +485,8 @@ class ReviewPage(Gtk.Box):
         if self.scanning:
             return
         self.looked = self.scanning = True
+        self.chosen = {}  # отмечает только пользователь и только то, что видит
+        self.tip_buttons()
         self.recheck.set_sensitive(False)
         self.summary.set_text("Смотрю Загрузки, Видео, Изображения и скриншоты…")
         home = self.win.app.paths.home
@@ -598,7 +626,115 @@ class ReviewPage(Gtk.Box):
         box.pack_start(line, True, True, 0)
         box.pack_start(self.done_move, False, False, 0)
         box.pack_start(self.done_undo, False, False, 0)
+        both = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        both.pack_start(box, False, False, 0)
+        both.pack_start(self.trash_row(found), False, False, 0)
+        return both
+
+    def trash_row(self, found):
+        """1.0: сколько лежит в «Можно удалить», кнопки «В корзину…» и «Вернуть из корзины»."""
+        home = self.win.app.paths.home
+        try:
+            plan = done.build_trash(found, home)
+        except OSError:
+            plan = done.TrashPlan()
+        count, phone = len(plan.items), len(plan.phone())
+        if count:
+            text = f"В «{done.DONE_DIR}»: {count} шт., {human(plan.size())}"
+            if phone:
+                text += f", на телефоне тоже удалятся: {phone}"
+        else:
+            text = f"В «{done.DONE_DIR}» пусто"
+        line = Gtk.Label(label=text, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END,
+                         tooltip_text="Файлы из этих папок уходят в корзину ноутбука только по "
+                         "кнопке, после списка. Что лежит в папке Syncthing, удалится и на телефоне.")
+        self.trash_button = Gtk.Button(label=f"В корзину ({count})…" if count else "В корзину…",
+                                       relief=Gtk.ReliefStyle.NONE,
+                                       tooltip_text="Покажет список и сколько удалится на телефоне, "
+                                       "уберёт в корзину после «да»")
+        self.trash_button.set_sensitive(bool(count))
+        self.trash_button.connect("clicked", lambda *_: self.ask_trash_done())
+        info = done.trash_last_info(self.win.app.paths)
+        self.trash_undo = Gtk.Button(label="Вернуть из корзины", relief=Gtk.ReliefStyle.NONE,
+                                     tooltip_text=f"Вернуть последнее удалённое в «{done.DONE_DIR}»"
+                                     + (f" ({info[1]} шт., {organizer.batch_time(info[0])})"
+                                        if info else ""))
+        self.trash_undo.set_sensitive(bool(info))
+        self.trash_undo.connect("clicked", lambda *_: self.ask_undo_trash())
+        box = Gtk.Box(spacing=8, margin_start=4)
+        box.pack_start(line, True, True, 0)
+        box.pack_start(self.trash_button, False, False, 0)
+        box.pack_start(self.trash_undo, False, False, 0)
         return box
+
+    def ask_trash_done(self):
+        """Список собирается заново: в папке могло что-то поменяться после проверки."""
+        self.trash_button.set_sensitive(False)
+        home = self.win.app.paths.home
+        work(lambda: done.build_trash(review.screens(home), home), self.trash_plan_ready)
+
+    def trash_plan_ready(self, plan, error):
+        if error:
+            self.summary.set_text(f"Не удалось собрать список: {printable(error)}")
+            self.trash_button.set_sensitive(True)
+            return
+        home = self.win.app.paths.home
+        if not plan.items:
+            self.win.message("Удалять нечего", done.trash_text(plan, home), Gtk.MessageType.INFO)
+            self.scan()
+            return
+        phone = len(plan.phone())
+        title = (f"В корзину? {phone} {plural(phone, 'удалится', 'удалятся', 'удалятся')} "
+                 "и на телефоне" if phone else "Убрать в корзину?")
+        if not self.win.order.confirm(title, done.confirm_text(plan),
+                                      done.trash_text(plan, home),
+                                      f"В корзину ({len(plan.items)})"):
+            self.trash_button.set_sensitive(True)
+            return
+        self.win.set_busy(f"Убираю «{done.DONE_DIR}» в корзину…")
+        paths = self.win.app.paths
+        work(lambda: done.execute_trash(plan, paths), self.trash_finished)
+
+    def trash_finished(self, result, error):
+        self.win.set_busy()
+        if error:
+            self.win.message("Удаление остановлено", printable(error), Gtk.MessageType.ERROR)
+        else:
+            _batch, gone, failed = result
+            text = done.trashed_text(gone) if gone else "Ничего не удалено."
+            if gone:
+                self.win.app.send_note(text, title=f"«{done.DONE_DIR}»: в корзине")
+            if failed:
+                text += f"\nОсталось на месте: {len(failed)}"
+                text += "".join(f"\n{printable(i.path.name)}: {why}" for i, why in failed[:SHOWN])
+            self.win.message("Готово", text, Gtk.MessageType.INFO)
+        self.scan()
+
+    def ask_undo_trash(self):
+        info = done.trash_last_info(self.win.app.paths)
+        if not info:
+            return
+        batch, count = info
+        if self.win.order.confirm("Вернуть из корзины?",
+                                  f"Вернуть {count} шт. ({organizer.batch_time(batch)}) из "
+                                  f"корзины в «{done.DONE_DIR}»? Файлы из папки Syncthing "
+                                  "снова уйдут и на телефон.", "", "Вернуть"):
+            self.win.set_busy("Возвращаю из корзины…")
+            paths = self.win.app.paths
+            work(lambda: done.undo_trash(paths, batch), self.trash_undone)
+
+    def trash_undone(self, result, error):
+        self.win.set_busy()
+        if error:
+            self.win.message("Возврат остановлен", printable(error), Gtk.MessageType.ERROR)
+        else:
+            back, skipped = result
+            text = f"Возвращено в «{done.DONE_DIR}»: {len(back)}."
+            if skipped:
+                text += f"\nНе вернулось: {len(skipped)}"
+                text += "".join(f"\n{printable(p)}: {why}" for p, why in skipped[:SHOWN])
+            self.win.message("Готово", text, Gtk.MessageType.INFO)
+        self.scan()
 
     def ask_move_done(self):
         """Список собирается заново: журнал могли поменять после проверки."""
@@ -701,6 +837,15 @@ class ReviewPage(Gtk.Box):
                           tooltip_text="Открыть папку с этим файлом")
         show.connect("clicked", lambda *_: show_in_files(shot.path))
         box = Gtk.Box(spacing=8)
+        tip = act.shot_tip(shot)
+        if any(t.path == shot.path for t in self.review.tips if t.action != "look"):
+            check = self.tip_check(tip or shot, "есть в советах выше: отметьте там")
+        elif tip is None:
+            check = self.tip_check(shot, "задача ещё не «готово» в журнале")
+        else:
+            check = self.tip_check(tip)
+        box.check = check
+        box.pack_start(check, False, False, 0)
         for widget in (when, where, status, name):
             box.pack_start(widget, widget is name, True, 0)
         copy = Gtk.Label(label="")  # пустая у оригинала, чтобы размеры шли ровно
@@ -717,6 +862,100 @@ class ReviewPage(Gtk.Box):
         box.shot = shot
         return box
 
+    # --- отмеченные советы: переместить, в корзину, вернуть -----------------
+
+    def tip_check(self, tip, note=""):
+        """Галочка совета, всегда снятая; если трогать нельзя, серая с причиной в подсказке."""
+        why = note or act.problem(tip, self.win.app.paths.home)
+        check = Gtk.CheckButton(sensitive=not why, tooltip_text=why or None)
+        check.connect("toggled", self.tip_toggled, tip)
+        return check
+
+    def tip_toggled(self, check, tip):
+        if check.get_active():
+            self.chosen[tip.path] = tip
+        else:
+            self.chosen.pop(tip.path, None)
+        self.tip_buttons()
+
+    def chosen_tips(self, kind):
+        return [tip for tip in self.chosen.values() if act.group(tip) == kind]
+
+    def tip_buttons(self):
+        for button, kind, text in ((self.tips_trash, act.TRASH, "В корзину"),
+                                   (self.tips_move, act.MOVE, "Переместить")):
+            count = len(self.chosen_tips(kind))
+            button.set_label(f"{text} ({count})…" if count else f"{text}…")
+            button.set_sensitive(bool(count))
+        info = act.last_info(self.win.app.paths) if self.looked else None
+        self.tips_undo.set_sensitive(bool(info))
+        self.tips_undo.set_tooltip_text("Вернуть последнее отсюда на прежние места"
+                                        + (f" ({info[1]} шт., {organizer.batch_time(info[0])})"
+                                           if info else ""))
+
+    def ask_tips(self, kind):
+        if self.win.busy:
+            return
+        tips, home = self.chosen_tips(kind), self.win.app.paths.home
+        self.win.set_busy("Готовлю список…")
+        # План строится заново: файлы могли измениться после проверки.
+        work(lambda: act.build(tips, home), lambda plan, error: self.tips_ready(kind, plan, error))
+
+    def tips_ready(self, kind, plan, error):
+        self.win.set_busy()
+        if error:
+            return self.win.message("Не удалось собрать список", error, Gtk.MessageType.ERROR)
+        details = act.plan_text(plan, self.win.app.paths.home)
+        if not plan.count():
+            return self.win.message("Делать нечего", details or "Список пуст.",
+                                    Gtk.MessageType.INFO)
+        what = f"{act.files(plan.count())}, {human(plan.size())}."
+        if kind == act.MOVE:
+            title, button = "Переместить отмеченное?", "Переместить"
+            text = f"{what} Ничего не заменяется, «Вернуть» вернёт на место."
+        else:
+            title, button = "Убрать отмеченное в корзину?", "В корзину"
+            text = f"{what} Это не навсегда: файлы лежат в корзине ноутбука, «Вернуть» вернёт их."
+        text = "\n".join(filter(None, (text, act.phone_note(plan))))
+        if self.win.order.confirm(title, text, details, button):
+            self.win.set_busy("Перемещаю…" if kind == act.MOVE else "Кладу в корзину…")
+            paths = self.win.app.paths
+            work(lambda: (plan, *act.execute(plan, paths)), self.tips_finished)
+
+    def tips_finished(self, result, error):
+        self.win.set_busy()
+        if error:
+            self.win.message("Остановлено", printable(error), Gtk.MessageType.ERROR)
+        else:
+            plan, _batch, ok, failed = result
+            self.win.message("Готово", act.result_text(plan, ok, failed), Gtk.MessageType.INFO)
+        self.scan()
+
+    def ask_undo_tips(self):
+        info = act.last_info(self.win.app.paths)
+        if not info or self.win.busy:
+            return
+        batch, count = info
+        if self.win.order.confirm("Вернуть на место?", f"Вернуть {count} шт. "
+                                  f"({organizer.batch_time(batch)}) на прежние места?", "",
+                                  "Вернуть"):
+            self.win.set_busy("Возвращаю…")
+            paths = self.win.app.paths
+            work(lambda: act.undo(paths, batch), self.tips_undone)
+
+    def tips_undone(self, result, error):
+        self.win.set_busy()
+        if error:
+            self.win.message("Возврат остановлен", printable(error), Gtk.MessageType.ERROR)
+        else:
+            back, skipped = result
+            text = f"Возвращено: {len(back)}."
+            if skipped:
+                text += f"\nНе вернулось: {len(skipped)}"
+                text += "".join(f"\n{printable(p)}: {why}" for p, why in skipped[:SHOWN])
+            self.win.message("Готово", text, Gtk.MessageType.INFO)
+        self.scan()
+
     def row(self, tip, home):
         name = Gtk.Label(label=printable(tip.path.name), xalign=0, hexpand=True,
                          ellipsize=Pango.EllipsizeMode.MIDDLE,
@@ -726,25 +965,30 @@ class ReviewPage(Gtk.Box):
                           tooltip_text="Открыть папку с этим файлом")
         show.connect("clicked", lambda *_: show_in_files(tip.path))
         top = Gtk.Box(spacing=8)
+        check = self.tip_check(tip)
+        top.pack_start(check, False, False, 0)
         top.pack_start(name, True, True, 0)
+        if act.project_of(tip.path, home) is not None:
+            top.pack_start(Gtk.Label(label="проект", tooltip_text=check.get_tooltip_text(),
+                                     sensitive=False), False, False, 0)
         if tip.synced:
             top.pack_start(Gtk.Label(label="⇄ телефон", tooltip_text=review.SYNC_NOTE[:1].upper()
                                      + review.SYNC_NOTE[1:]), False, False, 0)
         top.pack_start(size, False, False, 0)
         top.pack_start(show, False, False, 0)
-        why = label(review.tip_line(tip, home, sync=False), margin_start=12)
+        why = label(review.tip_line(tip, home, sync=False), margin_start=28)
         why.get_style_context().add_class("dim-label")
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin_start=4)
         box.pack_start(top, False, False, 0)
         box.pack_start(why, False, False, 0)
-        box.tip = tip
+        box.tip, box.check = tip, check
         return box
 
 
 class Window(Gtk.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="system-sweep", icon_name=APP_ICON,
-                         default_width=560, default_height=640)
+                         default_width=720, default_height=640)
         self.app = app
         self.checked = set()
         self.busy = False
@@ -1063,10 +1307,18 @@ class App(Gtk.Application):
         self.paths, self.scan_job, self.elevated = paths, scan_job, elevated
         self.health_job = health_job
         self.flatpak_job = health.flatpak_auto_update
+        self.look_job = look.check
+        self.phone_daily, self.phone_collect = phone.daily, phone.collect
+        self.phone_busy = False
+        self.look_busy = False
         self.nightly_load = nightly.load
         self.auto_setting = lambda: autoinstall.load_setting(nightly.Places().auto)
         self.one_click = update.available()
         self.update_root = update.root_run
+        self.news_tool = update.NEWS_TOOL.exists()  # без пакета кнопки «Прочитано» нет
+        self.read_news = update.news_run
+        self.news_busy = False
+        self.news_note = None
         self.update_user = lambda: (update.user_flatpak(), update.aur_pending())
         self.update_note = None
         self.nightly_note = None
@@ -1077,6 +1329,7 @@ class App(Gtk.Application):
         self.notification = None
         self.order_notification = None
         self.done_notification = None
+        self.trash_notification = None
         self.screens_job = review.screens
 
     def do_startup(self):
@@ -1090,6 +1343,7 @@ class App(Gtk.Application):
         self.build_tray()
         self.check(notify=True)
         GLib.timeout_add_seconds(TICK, self.tick)
+        GLib.timeout_add_seconds(PHONE_TICK, self.phone_tick)
 
     def follow_dark_theme(self):
         """GTK 3 сам не читает тёмную тему GNOME: переносим color-scheme в настройку GTK."""
@@ -1201,6 +1455,25 @@ class App(Gtk.Application):
                              "по-прежнему обновляете вы кнопкой «Обновить…».", max_width_chars=48)
         flatpak_note.get_style_context().add_class("dim-label")
         flatpak_note.set_margin_start(24)
+        keep_look = Gtk.CheckButton(label="Беречь вид папок приложений после обновлений")
+        keep_look.set_active(schedule.look_enabled(self.paths))
+        look_note = label("Для расширения Blur my Shell: если его обновление собьёт цвет текста, "
+                          "стекло или размытие папок, вид вернётся сам. Ваши ручные изменения "
+                          "запоминаются.", max_width_chars=48)
+        look_note.get_style_context().add_class("dim-label")
+        look_note.set_margin_start(24)
+        phone_cfg = phone.load(self.paths)
+        by_phone = Gtk.CheckButton(label="Спрашивать на телефоне через ntfy")
+        by_phone.set_active(phone.enabled(self.paths))
+        by_phone.set_sensitive(phone.ready(phone_cfg))
+        phone_note = label("Раз в день, если есть что убрать или разложить: на телефон придёт "
+                           "список с кнопками, без вашего нажатия ничего не меняется. Имена "
+                           "файлов проходят через сервер ntfy."
+                           + ("" if phone.ready(phone_cfg) else
+                              " Сначала в терминале:\nsystem-sweep phone --on"),
+                           max_width_chars=48, selectable=True)
+        phone_note.get_style_context().add_class("dim-label")
+        phone_note.set_margin_start(24)
         night = label(f"Ночное обслуживание: {nightly_timer_state()}")
         night_note = label("Раз в сутки от root: быстрые зеркала рядом (раз в неделю), заранее "
                            "скачанные обновления pacman, кэш пакетов (2 версии) и журнал до 200 МБ. "
@@ -1232,10 +1505,17 @@ class App(Gtk.Application):
                            max_width_chars=48, selectable=True)
         click_note.get_style_context().add_class("dim-label")
         click_note.set_margin_start(24)
-        box = dialog.get_content_area()
-        box.set_spacing(8)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        # Пунктов много: на низком экране настройки прокручиваются, кнопки всегда видны.
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                    propagate_natural_height=True, max_content_height=640,
+                                    width_request=570)
+        scroll.add(box)
+        dialog.get_content_area().pack_start(scroll, True, True, 0)
         for child in (row, note, Gtk.Separator(), order_row, Gtk.Separator(),
                       quiet, quiet_row, quiet_note, Gtk.Separator(), flatpak, flatpak_note,
+                      Gtk.Separator(), keep_look, look_note,
+                      Gtk.Separator(), by_phone, phone_note,
                       Gtk.Separator(), night, night_note, auto, auto_note,
                       click, click_note):
             child.set_margin_start(12)
@@ -1249,6 +1529,13 @@ class App(Gtk.Application):
             schedule.set_order_limit(self.paths, order_spin.get_value())
             schedule.set_quiet(self.paths, quiet.get_active(), quiet_spin.get_value())
             schedule.set_flatpak_auto(self.paths, flatpak.get_active())
+            if by_phone.get_active() != phone.enabled(self.paths):
+                if by_phone.get_active():
+                    phone.turn_on(self.paths)
+                else:
+                    phone.turn_off(self.paths)
+            schedule.set_look(self.paths, keep_look.get_active())
+            self.check_look()
         dialog.destroy()
 
     def show_total(self, snapshot, error=False):
@@ -1293,6 +1580,8 @@ class App(Gtk.Application):
         if notify:
             self.nightly_news()
             self.check_done()
+            self.check_look()
+            self.ask_phone()
         if notify and schedule.order_due(self.paths):
             self.check_order()
         if notify and schedule.quiet_enabled(self.paths) \
@@ -1317,23 +1606,88 @@ class App(Gtk.Application):
         if result.skipped or not (result.downloaded or result.freed >= NIGHTLY_WORTH or result.errors
                                   or installing):
             return
-        note = Notify.Notification.new("system-sweep", nightly.text(result), APP_ICON)
         actions = "actions" in (Notify.get_server_caps() or [])
+        button = actions and self.news_tool and bool(result.news)
+        note = Notify.Notification.new("system-sweep", nightly.text(result, button), APP_ICON)
         if actions and result.downloaded and not result.installed:
             note.add_action("update", "Обновить…", lambda *_: self.run_update())
         if actions and result.news:
-            note.add_action("news", "Новости Arch", lambda *_: self.open_news())
+            self.add_news_actions(note, button)
         try:
             note.show()
         except GLib.Error as exc:
             print(f"уведомление не показано: {exc.message}", file=sys.stderr)
         self.nightly_note = note  # иначе кнопка в уведомлении перестанет работать
 
-    def open_news(self):
+    def add_news_actions(self, note, button):
+        note.add_action("news", "Новости Arch", lambda *_: self.open_news(button))
+        if button:
+            note.add_action("read", "Прочитано", lambda *_: self.mark_news())
+
+    def open_news(self, offer=False):
         try:
             Gio.AppInfo.launch_default_for_uri(autoinstall.NEWS_PAGE, None)
         except GLib.Error as exc:
             print(f"новости не открылись: {exc.message}", file=sys.stderr)
+        if offer:  # GNOME закрыл уведомление после нажатия: кнопку даём ещё раз
+            self.news_message("Прочитали новость? Нажмите «Прочитано», и обновление сможет продолжиться.",
+                              "read", "Прочитано", self.mark_news)
+
+    def news_message(self, text, action="", title="", callback=None):
+        note = Notify.Notification.new("system-sweep", text, APP_ICON)
+        if action and "actions" in (Notify.get_server_caps() or []):
+            note.add_action(action, title, lambda *_: callback())
+        try:
+            note.show()
+        except GLib.Error as exc:
+            print(f"уведомление не показано: {exc.message}", file=sys.stderr)
+        self.news_note = note  # иначе кнопка перестанет работать
+
+    def mark_news(self):
+        """«Прочитано»: root-часть через pkexec, пароль спросит polkit."""
+        if self.news_busy:
+            return
+        self.news_busy = True
+        work(self.read_news, self.news_marked)
+
+    def news_marked(self, outcome, error):
+        self.news_busy = False
+        if error:
+            outcome = {"marked": [], "error": printable(error)}
+        if outcome["error"]:
+            self.news_message(f"Новости не отмечены: {outcome['error']}", "read", "Прочитано", self.mark_news)
+            return
+        titles = "; ".join(printable(title) for title, _ in outcome["marked"])
+        text = f"Отмечено прочитанным: {titles}" if titles else "Эти новости уже отмечены прочитанными."
+        if self.one_click:
+            self.news_message(text, "update", "Обновить систему", self.update_system)
+        else:
+            self.news_message(text)
+
+    def check_look(self):
+        """Вид папок GNOME: по галочке возвращает то, что сбило обновление расширения."""
+        if self.look_busy or not schedule.look_enabled(self.paths):
+            return
+        ext = look.folder(self.paths.home)
+        if ext is None:
+            return
+        self.look_busy = True
+        saved = schedule.load(self.paths).get("look")
+        work(lambda: self.look_job(ext, saved), self.look_checked)
+
+    def look_checked(self, found, error):
+        self.look_busy = False
+        if error:  # снимок не меняем: следующая проверка попробует снова
+            print(f"вид папок не проверен: {printable(error)}", file=sys.stderr)
+            return
+        if not schedule.look_enabled(self.paths):  # галочку сняли, пока шла проверка
+            return
+        result, snapshot = found
+        schedule.save(self.paths, look=snapshot)
+        if result.restored or result.doubtful:
+            health.log_event(self.paths, event="look", restored=result.restored,
+                             doubtful=result.doubtful)
+            self.send_note(look.text(result))
 
     def check_health(self, notify=False):
         """Обновления, перезагрузка, службы. Идёт отдельно от проверки диска: нужна сеть."""
@@ -1418,16 +1772,18 @@ class App(Gtk.Application):
             summary, flatpak_error, aur = {"error": printable(error)}, "", 0
         else:
             summary, flatpak_error, aur = outcome
-        message = update.text(summary, flatpak_error, aur)
+        actions = "actions" in (Notify.get_server_caps() or [])
+        button = actions and self.news_tool and bool(summary.get("news"))
+        message = update.text(summary, flatpak_error, aur, button)
         health.log_event(self.paths, event="system_update", installed=len(summary.get("installed") or []),
                          stopped=summary.get("skipped", ""), error=summary.get("error", ""), aur=aur)
         self.window.show_status(message.splitlines()[0])
         note = Notify.Notification.new("system-sweep", message, APP_ICON)
-        if "actions" in (Notify.get_server_caps() or []):
+        if actions:
             if aur:
                 note.add_action("aur", "AUR в терминале", lambda *_: self.run_aur())
             if summary.get("news"):
-                note.add_action("news", "Новости Arch", lambda *_: self.open_news())
+                self.add_news_actions(note, button)
         try:
             note.show()
         except GLib.Error as exc:
@@ -1512,15 +1868,57 @@ class App(Gtk.Application):
         if not isinstance(error, Busy):
             self.check()  # обновить цифры после чистки
 
-    def check_done(self):
-        """Тихо смотрит журнал скриншотов: есть ли новые «готово». Ничего не двигает."""
-        home = self.paths.home
-        work(lambda: done.ready(self.screens_job(home)), self.done_checked)
+    def ask_phone(self):
+        """Раз в день спрашивает на телефоне про советы, если это включено."""
+        if self.phone_busy or not phone.enabled(self.paths):
+            return
+        self.phone_busy = True
+        paths = self.paths
+        work(lambda: self.phone_daily(paths), self.phone_asked)
 
-    def done_checked(self, shots, error):
+    def phone_asked(self, _sent, error):
+        self.phone_busy = False
+        if error:
+            print(f"вопрос на телефон не отправлен: {printable(error)}", file=sys.stderr)
+            # При входе в систему сети часто ещё нет: пробуем снова через 10 минут.
+            GLib.timeout_add_seconds(PHONE_RETRY, lambda: self.ask_phone() or False)
+
+    def phone_tick(self):
+        """Ответ с телефона: выполняется только то, что было в вопросе."""
+        if not self.phone_busy and not self.window.busy and phone.poll_due(self.paths):
+            self.phone_busy = True
+            paths = self.paths
+            work(lambda: self.phone_collect(paths), self.phone_answered)
+        return True
+
+    def phone_answered(self, texts, error):
+        self.phone_busy = False
+        if error:
+            print(f"ответ с телефона не прочитан: {printable(error)}", file=sys.stderr)
+            return
+        for text in texts:
+            health.log_event(self.paths, event="phone", text=text)
+            self.send_note(text, title="Ответ с телефона")
+        if texts and self.window.review.looked:
+            self.window.review.scan()
+
+    def check_done(self):
+        """Тихо смотрит журнал скриншотов: есть ли новые «готово» и что лежит в «Можно удалить».
+        Ничего не двигает и не удаляет: только напоминает."""
+        home = self.paths.home
+
+        def job():
+            found = self.screens_job(home)
+            return done.ready(found), done.build_trash(found, home)
+
+        work(job, self.done_checked)
+
+    def done_checked(self, result, error):
         if error:
             print(f"журнал скриншотов не проверен: {printable(error)}", file=sys.stderr)
             return
+        shots, doomed = result
+        self.remind_trash(doomed)
         seen = schedule.load(self.paths).get("done_seen")
         fresh = done.unseen(shots or [], seen if isinstance(seen, list) else [])
         if not fresh:
@@ -1528,6 +1926,24 @@ class App(Gtk.Application):
         schedule.save(self.paths, done_seen=done.remember(fresh, seen if isinstance(seen, list)
                                                           else []))
         self.notify_done(fresh)
+
+    def remind_trash(self, plan):
+        """Раз в неделю: «в «Можно удалить» N файлов». Удаляет только кнопка в окне."""
+        if not plan.items or not done.remind_due(schedule.load(self.paths).get("trash_reminded"),
+                                                 time.time()):
+            return
+        schedule.save(self.paths, trash_reminded=time.time())
+        self.notify_trash(plan)
+
+    def notify_trash(self, plan):
+        note = Notify.Notification.new(f"«{done.DONE_DIR}»", done.remind_text(plan), APP_ICON)
+        if "actions" in (Notify.get_server_caps() or []):
+            note.add_action("open", "Посмотреть", lambda *_: self.window.show_review())
+        try:
+            note.show()
+        except GLib.Error as exc:
+            print(f"уведомление не показано: {exc.message}", file=sys.stderr)
+        self.trash_notification = note  # иначе кнопка в уведомлении перестанет работать
 
     def notify_done(self, shots):
         note = Notify.Notification.new("Скриншоты: готово", done.notify_text(shots), APP_ICON)
