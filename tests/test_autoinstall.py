@@ -248,6 +248,25 @@ class Parts(unittest.TestCase):
         self.assertEqual([title for _, title, _ in fresh], [NEW[0]])
         self.assertEqual(setting.news_read, NEW_TIME)
 
+    def test_mark_shown_leaves_newer_news_unread(self):
+        later = ("Позже", "https://archlinux.org/news/later/", "Sun, 21 Dec 2026 10:00:00 +0000")
+        setting = autoinstall.Setting(enabled=True, news_read=OLD_TIME)
+        marked = autoinstall.mark_shown(setting, [NEW[1]], get=lambda: rss(later, NEW, OLD))
+        self.assertEqual([title for _, title, _ in marked], [NEW[0]])
+        self.assertEqual(setting.news_read, NEW_TIME)
+        fresh = autoinstall.unread(autoinstall.parse_news(rss(later, NEW, OLD)), setting)
+        self.assertEqual([title for _, title, _ in fresh], [later[0]])
+
+    def test_mark_shown_unknown_link_changes_nothing(self):
+        setting = autoinstall.Setting(news_read=OLD_TIME)
+        self.assertEqual(autoinstall.mark_shown(setting, ["https://x/"], get=lambda: rss(NEW)), [])
+        self.assertEqual(setting.news_read, OLD_TIME)
+
+    def test_several_news_are_counted(self):
+        later = ("Позже", "https://archlinux.org/news/later/", "Sun, 21 Dec 2026 10:00:00 +0000")
+        result, _ = go(news=rss(later, NEW, OLD))
+        self.assertTrue(result.skipped.endswith("Позже (и ещё 1)"))
+
     def test_setting_round_trip(self):
         path = Path(tempfile.mkdtemp()) / "state" / "auto-install.json"
         self.assertFalse(autoinstall.load_setting(path).enabled)

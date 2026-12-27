@@ -292,7 +292,8 @@ def install(setting, runner, get=fetch, have=shutil.which, battery=on_battery, u
         return result
     if fresh:
         result.news = [[title, link] for _, title, link in fresh]
-        result.skipped = "на archlinux.org новость: " + fresh[0][1]
+        more = f" (и ещё {len(fresh) - 1})" if len(fresh) > 1 else ""
+        result.skipped = "на archlinux.org новость: " + fresh[0][1] + more
         return result
     try:
         names, refuse, result.answered = preflight(runner)
@@ -345,3 +346,19 @@ def mark_read(setting, get=fetch):
     fresh = unread(items, setting)
     setting.news_read = max([setting.news_read] + [item[0] for item in items])
     return fresh
+
+
+def mark_shown(setting, links, get=fetch):
+    """Отмечает прочитанными новости из уведомления (по ссылкам), не всё, что есть на сайте.
+
+    Вышедшее позже показанного остаётся непрочитанным и снова остановит обновление.
+    Возвращает новости, которые были непрочитанными и теперь отмечены.
+    """
+    items = news(get)
+    shown = [stamp for stamp, _, link in items if link in links]
+    if not shown:
+        return []
+    upto = max(shown)
+    marked = [item for item in unread(items, setting) if item[0] <= upto]
+    setting.news_read = max(setting.news_read, upto)
+    return marked
