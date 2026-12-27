@@ -40,6 +40,7 @@ package() {
   install -Dm755 packaging/system-sweep "$pkgdir/usr/bin/system-sweep"
   # Кнопка «Обновить систему»: часть от root и действие polkit (по умолчанию с паролем).
   install -Dm755 packaging/system-sweep-update-root "$pkgdir/usr/lib/$pkgname/update-root"
+  install -Dm755 packaging/system-sweep-news-root "$pkgdir/usr/lib/$pkgname/news-root"
   install -Dm644 packaging/org.albert.SystemSweep.update.policy \
     "$pkgdir/usr/share/polkit-1/actions/org.albert.SystemSweep.update.policy"
   install -Dm644 packaging/system-sweep.desktop \

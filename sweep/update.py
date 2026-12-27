@@ -24,6 +24,8 @@ from .scanner import run
 
 ROOT_TOOL = Path("/usr/lib/system-sweep/update-root")
 ACTION = "org.albert.systemsweep.update"
+NEWS_TOOL = Path("/usr/lib/system-sweep/news-root")
+NEWS_ACTION = "org.albert.systemsweep.news"
 RULE = Path("/etc/polkit-1/rules.d/50-system-sweep-update.rules")
 # Папка правил polkit закрыта для чтения обычному пользователю, поэтому отметка лежит рядом.
 MARK = Path("/var/lib/system-sweep/one-click")
@@ -101,6 +103,18 @@ def root_run(on_event, popen=subprocess.Popen, tool=ROOT_TOOL):
         tail = " ".join(line for line in lines[-3:] if line.strip())
         summary = {"error": f"{reason}. {tail}".strip(), "installed": [], "errors": {}}
     return summary
+
+
+def news_run(runner=run, tool=NEWS_TOOL):
+    """pkexec news-root: отметить показанные новости. {"marked": [...], "error": ""}."""
+    code, out, err = runner("pkexec", str(tool), timeout=600)
+    try:
+        data = json.loads(out.strip().splitlines()[-1])
+        return {"marked": list(data["marked"]), "error": str(data["error"])}
+    except (ValueError, KeyError, TypeError, IndexError):
+        reason = PKEXEC_CODES.get(code, f"pkexec вернул {code}")
+        lines = [line for line in err.splitlines() if line.strip()]
+        return {"marked": [], "error": f"{reason}. {lines[-1] if lines else ''}".strip()}
 
 
 def user_flatpak(runner=run, have=shutil.which):

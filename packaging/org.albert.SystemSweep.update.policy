@@ -18,4 +18,17 @@
     </defaults>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/system-sweep/update-root</annotate>
   </action>
+  <action id="org.albert.systemsweep.news">
+    <description>Mark Arch news as read in System Sweep</description>
+    <description xml:lang="ru">Отметить новости Arch прочитанными в System Sweep</description>
+    <message>Authentication is required to mark Arch news as read</message>
+    <message xml:lang="ru">Чтобы отметить новости Arch прочитанными, нужен пароль</message>
+    <icon_name>system-sweep</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/system-sweep/news-root</annotate>
+  </action>
 </policyconfig>
