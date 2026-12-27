@@ -1,7 +1,11 @@
+import contextlib
+import io
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from sweep import autoinstall, news_root, nightly, update
 
@@ -18,8 +22,7 @@ class Mark(unittest.TestCase):
         autoinstall.save_setting(self.places.auto, autoinstall.Setting(news_read=OLD_TIME))
 
     def night(self, stamp, *items):
-        self.places.result.write_text(json.dumps({"time": stamp,
-                                                  "news": [[t, u] for t, u, _ in items]}))
+        nightly.save(nightly.Night(time=stamp, news=[[t, u] for t, u, _ in items]), self.places)
 
     def button(self, *records):
         (self.places.state / "update.jsonl").write_text("".join(
@@ -39,6 +42,47 @@ class Mark(unittest.TestCase):
         self.night(10, NEW)
         self.button((20, [LATER, NEW]), (30, []))
         self.assertEqual(news_root.shown_links(self.places), [LATER[1], NEW[1]])
+
+    def test_skipped_night_does_not_hide_shown_news(self):
+        self.night(10, NEW)
+        self.night(20)
+        self.assertEqual(news_root.shown_links(self.places), [NEW[1]])
+
+    def test_older_news_outside_the_list_stays_unread(self):
+        self.night(10, LATER)
+        outcome = news_root.mark(self.places, get=lambda: rss(LATER, NEW, OLD))
+        self.assertEqual(outcome["marked"], [])
+        self.assertIn("изменился", outcome["error"])
+        self.assertEqual(self.read(), OLD_TIME)
+
+    def test_link_gone_from_feed_is_not_a_success(self):
+        self.night(10, LATER)
+        self.assertTrue(news_root.mark(self.places, get=lambda: rss(OLD))["error"])
+        self.assertEqual(self.read(), OLD_TIME)
+
+    def test_bad_feed_changes_nothing(self):
+        self.night(10, NEW)
+        self.assertTrue(news_root.mark(self.places, get=lambda: b"<not rss")["error"])
+        self.assertEqual(self.read(), OLD_TIME)
+
+    def test_turning_off_during_download_is_kept(self):
+        self.night(10, NEW)
+        autoinstall.save_setting(self.places.auto, autoinstall.Setting(enabled=True, news_read=OLD_TIME))
+
+        def get():
+            autoinstall.save_setting(self.places.auto, autoinstall.Setting(news_read=OLD_TIME))
+            return rss(NEW)
+
+        news_root.mark(self.places, get=get)
+        self.assertFalse(autoinstall.load_setting(self.places.auto).enabled)
+
+    def test_main_without_root_does_nothing(self):
+        out = io.StringIO()
+        with mock.patch.object(news_root.os, "geteuid", return_value=1000), \
+                mock.patch.object(news_root, "mark", side_effect=AssertionError), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(news_root.main(), 1)
+        self.assertIn("root", out.getvalue())
 
     def test_nothing_shown(self):
         outcome = news_root.mark(self.places, get=lambda: self.fail("сеть не нужна"))
@@ -65,6 +109,12 @@ class Run(unittest.TestCase):
 
         self.assertEqual(update.news_run(runner), {"marked": [["X", "u"]], "error": ""})
         self.assertEqual(calls, [("pkexec", "/usr/lib/system-sweep/news-root")])
+
+    def test_timeout_is_reported(self):
+        def runner(*cmd, timeout=0):
+            raise subprocess.TimeoutExpired(cmd, timeout)
+
+        self.assertIn("TimeoutExpired", update.news_run(runner)["error"])
 
     def test_cancelled_password(self):
         outcome = update.news_run(lambda *cmd, timeout=0: (126, "", ""))

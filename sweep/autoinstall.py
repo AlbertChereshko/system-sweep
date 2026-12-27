@@ -355,10 +355,12 @@ def mark_shown(setting, links, get=fetch):
     Возвращает новости, которые были непрочитанными и теперь отмечены.
     """
     items = news(get)
-    shown = [stamp for stamp, _, link in items if link in links]
-    if not shown:
+    # Прочитанное задаётся одной датой, поэтому не поднимаем её до новости, которую не показывали.
+    hidden = min((stamp for stamp, _, link in unread(items, setting) if link not in links),
+                 default=float("inf"))
+    upto = max((stamp for stamp, _, link in items if link in links and stamp < hidden), default=None)
+    if upto is None:
         return []
-    upto = max(shown)
     marked = [item for item in unread(items, setting) if item[0] <= upto]
     setting.news_read = max(setting.news_read, upto)
     return marked

@@ -107,7 +107,10 @@ def root_run(on_event, popen=subprocess.Popen, tool=ROOT_TOOL):
 
 def news_run(runner=run, tool=NEWS_TOOL):
     """pkexec news-root: отметить показанные новости. {"marked": [...], "error": ""}."""
-    code, out, err = runner("pkexec", str(tool), timeout=600)
+    try:
+        code, out, err = runner("pkexec", str(tool), timeout=600)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"marked": [], "error": f"pkexec не запустился или не дождался пароля ({type(exc).__name__})"}
     try:
         data = json.loads(out.strip().splitlines()[-1])
         return {"marked": list(data["marked"]), "error": str(data["error"])}

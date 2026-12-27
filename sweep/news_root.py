@@ -15,20 +15,21 @@ from . import autoinstall, nightly
 
 
 def records(places):
-    """Итоги, записанные root: последняя ночь и журнал кнопки «Обновить систему»."""
-    try:
-        yield json.loads(places.result.read_text())
-    except (OSError, ValueError):
-        pass
-    try:
-        lines = (places.state / "update.jsonl").read_text(encoding="utf-8").splitlines()
-    except (OSError, ValueError):
-        return
-    for line in lines:
+    """Итоги, записанные root: журналы ночей и кнопки «Обновить систему».
+
+    Берутся журналы, а не nightly.json: пропущенная ночь перезаписывает его без новостей,
+    а уведомление со вчерашней кнопкой ещё висит.
+    """
+    for journal in (places.log, places.state / "update.jsonl"):
         try:
-            yield json.loads(line)
-        except ValueError:
+            lines = journal.read_text(encoding="utf-8").splitlines()
+        except (OSError, ValueError):
             continue
+        for line in lines:
+            try:
+                yield json.loads(line)
+            except ValueError:
+                continue
 
 
 def shown_links(places):
@@ -50,13 +51,19 @@ def mark(places, get=autoinstall.fetch):
     links = shown_links(places)
     if not links:
         return {"marked": [], "error": "нет новостей из уведомлений"}
-    setting = autoinstall.load_setting(places.auto)
     try:
-        marked = autoinstall.mark_shown(setting, links, get)
+        data = get()
+        items = autoinstall.parse_news(data)
     except Exception as exc:  # noqa: BLE001  нет сети, сайт молчит, кривой RSS
         return {"marked": [], "error": f"не удалось открыть новости Arch ({type(exc).__name__})"}
+    # Настройку читаем после сети: `auto-install --off` за это время не должен пропасть.
+    setting = autoinstall.load_setting(places.auto)
+    marked = autoinstall.mark_shown(setting, links, lambda: data)
     if marked:
         autoinstall.save_setting(places.auto, setting)
+    elif autoinstall.unread(items, setting) or not any(link in links for _, _, link in items):
+        return {"marked": [], "error": "список новостей на сайте изменился, нажмите «Обновить систему», "
+                                       "чтобы увидеть новый"}
     return {"marked": [[title, link] for _, title, link in marked], "error": ""}
 
 
